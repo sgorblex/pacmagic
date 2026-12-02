@@ -13,7 +13,7 @@ use crate::core::{
     PackageManager, Result,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -335,6 +335,21 @@ impl Flake {
   lib = sys.pkgs.lib;
   declared = map (p: p.outPath) (sys.config.environment.systemPackages
     ++ lib.concatMap (u: u.packages) (lib.attrValues sys.config.users.users));
+  safe = v: let r = builtins.tryEval v; in if r.success then r.value else null;
+  # Newer nixpkgs nests alternatives: {{ licenses = [ ... ]; operator = "OR"; }}
+  licenseName = l:
+    if !(builtins.isAttrs l) then toString l
+    else if l ? licenses then lib.concatStringsSep " ${{l.operator or "OR"}} " (map licenseName l.licenses)
+    else l.spdxId or l.fullName or "unknown";
+  details = p: let
+    meta = p.meta or {{ }};
+    homepage = meta.homepage or null;
+  in {{
+    version = safe (p.version or null);
+    description = safe (meta.description or null);
+    homepage = safe (if builtins.isList homepage then lib.findFirst (_: true) null homepage else homepage);
+    license = safe (lib.concatStringsSep ", " (map licenseName (lib.toList (meta.license or [ ]))));
+  }};
   describe = name: let
     found = builtins.tryEval (lib.attrByPath (lib.splitString "." name) null sys.pkgs);
     status =
@@ -345,7 +360,8 @@ impl Flake {
       else if builtins.elem found.value.outPath declared then "declared"
       else "ok";
   in
-    {{ inherit status; }};
+    {{ inherit status; }}
+    // lib.optionalAttrs (status == "ok" || status == "declared") (details found.value);
 in {{
   imported = builtins.any (f: baseNameOf (toString f) == "{module}")
     sys.options.environment.systemPackages.files;
@@ -400,6 +416,10 @@ enum Status {
 #[derive(Debug, Deserialize)]
 struct PackageEvaluation {
     status: Status,
+    version: Option<String>,
+    description: Option<String>,
+    homepage: Option<String>,
+    license: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -712,14 +732,8 @@ impl PackageManager for Nixos {
     }
 
     fn supports_operation(&self, operation: Operation) -> bool {
-        matches!(
-            operation,
-            Operation::Install
-                | Operation::Remove
-                | Operation::Update
-                | Operation::UpgradeAll
-                | Operation::List
-        )
+        // Not Upgrade: a single package's version follows the flake lock
+        operation != Operation::Upgrade
     }
 
     fn install(&self, packages: &[&str], options: &OperationOptions) -> Result<()> {
@@ -858,8 +872,33 @@ impl PackageManager for Nixos {
         self.rebuild(&flake, options)
     }
 
-    fn search(&self, _query: &str, _options: &OperationOptions) -> Result<Vec<Package>> {
-        Err(self.unsupported(Operation::Search))
+    fn search(&self, query: &str, options: &OperationOptions) -> Result<Vec<Package>> {
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        if terms.is_empty() {
+            return Err(PacMagicError::InvalidOperation(
+                "Search needs at least one term".to_string(),
+            ));
+        }
+        if terms.iter().any(|t| t.starts_with('-')) {
+            return Err(PacMagicError::InvalidOperation(
+                "Search terms cannot start with '-'".to_string(),
+            ));
+        }
+        let flake = self.flake()?;
+        log::info!(
+            "Searching the nixpkgs your flake pins; the first search evaluates all of it and can take a minute"
+        );
+        // --inputs-from: the flake's locked nixpkgs, not whatever the registry points at
+        let mut cmd = Command::new("nix");
+        cmd.args(["search", "--json", "--no-write-lock-file", "--inputs-from"])
+            .arg(&flake.dir)
+            .arg("nixpkgs")
+            .args(&terms);
+        let output = Self::executor(options).execute_capture(cmd)?;
+        if options.dry_run {
+            return Ok(Vec::new());
+        }
+        search_results(&output, self.name())
     }
 
     fn list_installed(&self, _options: &OperationOptions) -> Result<Vec<Package>> {
@@ -876,28 +915,210 @@ impl PackageManager for Nixos {
             .collect())
     }
 
-    fn info(&self, _packages: &[&str], _options: &OperationOptions) -> Result<()> {
-        Err(self.unsupported(Operation::Info))
+    fn info(&self, packages: &[&str], options: &OperationOptions) -> Result<()> {
+        for package in packages {
+            validate_attr_path(package)?;
+        }
+        let flake = self.flake()?;
+        let managed = match flake.load_packages() {
+            Ok(managed) => managed,
+            // Before init nothing is managed, but info still works
+            Err(PacMagicError::SetupRequired(_)) => ManagedPackages::default(),
+            Err(e) => return Err(e),
+        };
+        let evaluation = flake.evaluate(packages, options.verbose)?;
+
+        let mut missing = Vec::new();
+        let mut records = Vec::new();
+        for &name in packages {
+            let Some(package) = evaluation.packages.get(name) else {
+                continue;
+            };
+            let installed = match package.status {
+                Status::Missing => {
+                    missing.push(name);
+                    continue;
+                }
+                Status::NotAPackage => {
+                    records.push(format!("{}: a package set, not a package", name));
+                    continue;
+                }
+                Status::Unavailable => {
+                    records.push(format!(
+                        "{}: cannot be installed with the current configuration \
+                         (removed, broken, or unfree/insecure and not allowed)",
+                        name
+                    ));
+                    continue;
+                }
+                _ if managed.user.contains(name) => "yes, by pacmagic (user)",
+                _ if managed.system.contains(name) => "yes, by pacmagic (system)",
+                Status::Declared => "yes, declared outside pacmagic",
+                Status::Ok => "no",
+            };
+            records.push(info_record(name, package, installed));
+        }
+        if !records.is_empty() {
+            println!("{}", records.join("\n\n"));
+        }
+
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(PacMagicError::PackageNotFound(missing.join(", ")))
+        }
     }
 
-    fn clean(&self, _options: &OperationOptions) -> Result<()> {
-        Err(self.unsupported(Operation::Clean))
+    fn clean(&self, options: &OperationOptions) -> Result<()> {
+        let mut cmd = Command::new("nix");
+        cmd.args(["store", "gc"]).args(&options.extra_flags);
+        Self::executor(options).execute_interactive(cmd)?;
+        // Deliberately not nix-collect-garbage -d: deleting old generations
+        // also deletes the ability to roll back to them
+        println!(
+            "Old generations still keep their packages. To delete them too, losing the \
+             ability to roll back to them: sudo nix-collect-garbage -d"
+        );
+        Ok(())
     }
 
-    fn files(&self, _package: &str, _options: &OperationOptions) -> Result<Vec<String>> {
-        Err(self.unsupported(Operation::Files))
+    fn files(&self, package: &str, options: &OperationOptions) -> Result<Vec<String>> {
+        validate_attr_path(package)?;
+        let flake = self.flake()?;
+        let installable = format!("{}.pkgs.{}", flake.system_ref(), package);
+
+        // The outputs installing it would add (`bin` but not `dev`, say)
+        let mut cmd = Command::new("nix");
+        cmd.args(["eval", "--json", "--no-write-lock-file"])
+            .arg(&installable)
+            .arg("--apply")
+            .arg(
+                "p: builtins.listToAttrs (map (o: { name = o; value = p.${o}.outPath; }) \
+                 (p.meta.outputsToInstall or [ \"out\" ]))",
+            );
+        let outputs: BTreeMap<String, PathBuf> = serde_json::from_str(
+            &CommandExecutor::new(false, options.verbose).execute_capture(cmd)?,
+        )?;
+
+        if outputs.values().any(|path| !path.exists()) {
+            // Not in the store yet: fetch it (or build it) without installing it
+            let names: Vec<&str> = outputs.keys().map(String::as_str).collect();
+            let mut cmd = Command::new("nix");
+            cmd.args(["build", "--no-link", "--no-write-lock-file"])
+                .arg(format!("{}^{}", installable, names.join(",")));
+            Self::executor(options).execute_interactive(cmd)?;
+            if options.dry_run {
+                return Ok(Vec::new());
+            }
+        }
+
+        let mut files = Vec::new();
+        for path in outputs.values() {
+            list_files(path, &mut files);
+        }
+        files.sort();
+        Ok(files)
     }
 
-    fn check(&self, _options: &OperationOptions) -> Result<()> {
-        Err(self.unsupported(Operation::Check))
+    fn check(&self, options: &OperationOptions) -> Result<()> {
+        let flake = self.flake()?;
+        let mut cmd = Command::new("nix");
+        cmd.args(["flake", "check", "--no-build", "--no-write-lock-file"])
+            .arg(&flake.dir)
+            .args(&options.extra_flags);
+        Self::executor(options).execute_interactive(cmd)
     }
 
-    fn autoremove(&self, _options: &OperationOptions) -> Result<()> {
-        Err(self.unsupported(Operation::Autoremove))
+    fn autoremove(&self, options: &OperationOptions) -> Result<()> {
+        // Nothing is ever left orphaned in Nix: a dependency nothing refers to
+        // is just a store path that garbage collection deletes
+        println!("Nix has no orphaned dependencies; collecting unreferenced store paths instead.");
+        self.clean(options)
     }
 
-    fn owns(&self, _file_or_command: &str, _options: &OperationOptions) -> Result<String> {
-        Err(self.unsupported(Operation::Owns))
+    fn owns(&self, file_or_command: &str, _options: &OperationOptions) -> Result<String> {
+        let path = if file_or_command.contains('/') {
+            PathBuf::from(file_or_command)
+        } else {
+            which::which(file_or_command).map_err(|_| {
+                PacMagicError::PackageNotFound(format!("no command '{}' in PATH", file_or_command))
+            })?
+        };
+        // Profiles are symlink farms: the real file is in its package's store path
+        let real = fs::canonicalize(&path)?;
+        store_package_name(&real).ok_or_else(|| {
+            PacMagicError::PackageNotFound(format!("{} is not in the Nix store", real.display()))
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchHit {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// Turn `nix search --json` output into packages named by attribute path
+fn search_results(json: &str, manager: &str) -> Result<Vec<Package>> {
+    let hits: HashMap<String, SearchHit> = serde_json::from_str(json)?;
+    let mut packages: Vec<Package> = hits
+        .into_iter()
+        .map(|(key, hit)| {
+            // `legacyPackages.<system>.<attr path>`
+            let name = key.splitn(3, '.').nth(2).unwrap_or(&key).to_string();
+            let mut package = Package::new(name, manager.to_string());
+            package.description = hit.description;
+            package.version = hit.version;
+            package
+        })
+        .collect();
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(packages)
+}
+
+/// The fields `info` prints for one package, skipping the ones nixpkgs leaves empty
+fn info_record(name: &str, package: &PackageEvaluation, installed: &str) -> String {
+    let fields = [
+        ("Name", Some(name)),
+        ("Version", package.version.as_deref()),
+        ("Description", package.description.as_deref()),
+        ("Homepage", package.homepage.as_deref()),
+        ("License", package.license.as_deref()),
+        ("Installed", Some(installed)),
+    ];
+    fields
+        .iter()
+        .filter_map(|(label, value)| {
+            value
+                .filter(|v| !v.is_empty())
+                .map(|v| format!("{:<12}: {}", label, v))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The `name-version` part of the store path a file lives in
+fn store_package_name(path: &Path) -> Option<String> {
+    let entry = path.strip_prefix("/nix/store").ok()?.components().next()?;
+    let (_hash, name) = entry.as_os_str().to_str()?.split_once('-')?;
+    Some(name.to_string())
+}
+
+/// Every file and symlink under `path`, without following symlinks
+fn list_files(path: &Path, files: &mut Vec<String>) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                list_files(&entry.path(), files);
+            }
+        }
+    } else {
+        files.push(path.display().to_string());
     }
 }
 
@@ -1019,6 +1240,89 @@ mod tests {
         assert!(packages.remove("bat"));
         assert!(!packages.remove("bat"));
         assert_eq!(packages, ManagedPackages::default());
+    }
+
+    #[test]
+    fn test_operation_support() {
+        let nixos = Nixos::new();
+        for &op in Operation::all() {
+            assert_eq!(
+                nixos.supports_operation(op),
+                op != Operation::Upgrade,
+                "{op}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_info_record_skips_empty_fields() {
+        let package = PackageEvaluation {
+            status: Status::Ok,
+            version: Some("14.1.1".to_string()),
+            description: Some(String::new()),
+            homepage: None,
+            license: Some("MIT".to_string()),
+        };
+        assert_eq!(
+            info_record("ripgrep", &package, "no"),
+            "Name        : ripgrep\nVersion     : 14.1.1\nLicense     : MIT\nInstalled   : no"
+        );
+    }
+
+    #[test]
+    fn test_search_results() {
+        let json = r#"{
+            "legacyPackages.x86_64-linux.ripgrep-all": {"description": "rga", "pname": "ripgrep-all", "version": "0.10.10"},
+            "legacyPackages.x86_64-linux.python3Packages.requests": {"description": "HTTP", "pname": "requests", "version": "2.34.2"},
+            "legacyPackages.x86_64-linux.ripgrep": {"description": "rg", "pname": "ripgrep", "version": "15.2.0"}
+        }"#;
+        let found: Vec<(String, Option<String>)> = search_results(json, "nixos")
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.name, p.version))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (
+                    "python3Packages.requests".to_string(),
+                    Some("2.34.2".to_string())
+                ),
+                ("ripgrep".to_string(), Some("15.2.0".to_string())),
+                ("ripgrep-all".to_string(), Some("0.10.10".to_string())),
+            ]
+        );
+        assert!(search_results("{}", "nixos").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_store_package_name() {
+        assert_eq!(
+            store_package_name(Path::new(
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-ripgrep-15.2.0/bin/rg"
+            )),
+            Some("ripgrep-15.2.0".to_string())
+        );
+        assert_eq!(store_package_name(Path::new("/usr/bin/rg")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_list_files_does_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("bin")).unwrap();
+        fs::write(dir.path().join("bin").join("tool"), "").unwrap();
+        std::os::unix::fs::symlink("/", dir.path().join("root")).unwrap();
+        let mut files = Vec::new();
+        list_files(dir.path(), &mut files);
+        files.sort();
+        assert_eq!(
+            files,
+            vec![
+                dir.path().join("bin").join("tool").display().to_string(),
+                dir.path().join("root").display().to_string(),
+            ]
+        );
     }
 
     #[test]
