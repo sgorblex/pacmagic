@@ -62,7 +62,7 @@ TOML config loaded from `$XDG_CONFIG_HOME` (or `~/.config` on Linux, `~/Library/
 
 ### Platform detection (`src/platform/mod.rs`)
 
-`PlatformDetector` detects OS and (on Linux) distro from `/etc/*-release` files, maps distro → recommended package manager, and exposes `is_rolling_release()` (Arch/Gentoo/Tumbleweed/Debian-unstable/Fedora-Rawhide), which drives the `InstallPreUpdateBehavior::Default` policy in `lib.rs`.
+`PlatformDetector` detects OS and (on Linux) distro from `/etc/*-release` and marker files (`/etc/NIXOS`), maps distro → recommended package manager, and exposes `is_rolling_release()` (Arch/Gentoo/Tumbleweed/Debian-unstable/Fedora-Rawhide), which drives the `InstallPreUpdateBehavior::Default` policy in `lib.rs`.
 
 ### CLI-only code (`src/main.rs`, `src/completion.rs`, `src/command_names.rs`)
 

@@ -38,6 +38,9 @@ impl PlatformDetector {
     #[cfg(target_os = "linux")]
     pub fn detect_linux_distro() -> LinuxDistribution {
         // Check for specific distribution files
+        if fs::metadata("/etc/NIXOS").is_ok() {
+            return LinuxDistribution::NixOS;
+        }
         if fs::metadata("/etc/arch-release").is_ok() {
             return LinuxDistribution::Arch;
         }
@@ -91,6 +94,7 @@ impl PlatformDetector {
                         LinuxDistribution::OpenSUSE => Some("zypper"),
                         LinuxDistribution::Alpine => Some("apk"),
                         LinuxDistribution::Gentoo => Some("emerge"),
+                        LinuxDistribution::NixOS => Some("nixos"),
                         LinuxDistribution::Unknown => None,
                     }
                 }
@@ -136,6 +140,9 @@ impl PlatformDetector {
             | LinuxDistribution::PopOS
             | LinuxDistribution::RedHat
             | LinuxDistribution::Alpine
+            // Releases and nixos-unstable alike: the flake lock is a deliberate
+            // pin, so installs must not move it implicitly
+            | LinuxDistribution::NixOS
             | LinuxDistribution::Unknown => false,
         }
     }
@@ -197,6 +204,7 @@ pub enum LinuxDistribution {
     OpenSUSE,
     Alpine,
     Gentoo,
+    NixOS,
     Unknown,
 }
 
@@ -213,6 +221,7 @@ impl std::fmt::Display for LinuxDistribution {
             LinuxDistribution::OpenSUSE => "openSUSE",
             LinuxDistribution::Alpine => "Alpine Linux",
             LinuxDistribution::Gentoo => "Gentoo",
+            LinuxDistribution::NixOS => "NixOS",
             LinuxDistribution::Unknown => "Unknown",
         };
         write!(f, "{}", s)
@@ -273,6 +282,7 @@ mod tests {
             | LinuxDistribution::OpenSUSE
             | LinuxDistribution::Alpine
             | LinuxDistribution::Gentoo
+            | LinuxDistribution::NixOS
             | LinuxDistribution::Unknown => {}
         }
     }
@@ -310,6 +320,7 @@ mod tests {
                         LinuxDistribution::OpenSUSE => assert_eq!(pm, Some("zypper")),
                         LinuxDistribution::Alpine => assert_eq!(pm, Some("apk")),
                         LinuxDistribution::Gentoo => assert_eq!(pm, Some("emerge")),
+                        LinuxDistribution::NixOS => assert_eq!(pm, Some("nixos")),
                         LinuxDistribution::Unknown => assert_eq!(pm, None),
                     }
                 }

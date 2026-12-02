@@ -121,7 +121,7 @@ Default aliases (from `Operation::default_aliases()`) are always merged in on lo
 
 ### 6. Platform Detection
 
-`src/platform/mod.rs`'s `PlatformDetector` detects OS and (on Linux) distro from `/etc/*-release` files, maps distro → recommended package manager, and exposes `is_rolling_release()` (Arch/Gentoo/openSUSE Tumbleweed/Debian unstable/Fedora Rawhide).
+`src/platform/mod.rs`'s `PlatformDetector` detects OS and (on Linux) distro from `/etc/*-release` and marker files (`/etc/NIXOS`), maps distro → recommended package manager, and exposes `is_rolling_release()` (Arch/Gentoo/openSUSE Tumbleweed/Debian unstable/Fedora Rawhide).
 
 Priority order when multiple package managers are available:
 1. User-specified in config
