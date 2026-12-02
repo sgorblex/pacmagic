@@ -34,6 +34,14 @@ pub enum PacMagicError {
     #[error("Package not found: {0}")]
     PackageNotFound(String),
 
+    /// Something the user must set up by hand first; the message says what
+    #[error("Setup needed: {0}")]
+    SetupRequired(String),
+
+    /// A package exists but this package manager does not manage it
+    #[error("Not managed by pacmagic:\n{0}")]
+    NotManaged(String),
+
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 

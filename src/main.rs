@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
+use pacmagic::adapters::nixos::{self, NixosSettings};
 use pacmagic::{
     AdapterRegistry, Config, InstallBehavior, Operation, OperationOptions, PacMagic, PackageSource,
     PlatformDetector,
@@ -168,6 +169,13 @@ enum Commands {
         /// Force overwrite existing config
         #[arg(short, long)]
         force: bool,
+    },
+
+    /// Set up the nixos package manager: create its package list and module in the system flake
+    InitNixos {
+        /// The system flake's directory (default: where /etc/nixos/flake.nix points)
+        #[arg(long)]
+        flake: Option<std::path::PathBuf>,
     },
 
     /// Find which package owns a file or command
@@ -582,6 +590,42 @@ fn run(cli: Cli, default_command_used: bool) -> pacmagic::Result<()> {
             Config::write_template_to(&config_path, &pm_names)?;
             println!("Configuration file created at: {}", config_path.display());
             println!("Edit this file to customize PacMagic behavior.");
+        }
+
+        Commands::InitNixos { flake } => {
+            let settings =
+                NixosSettings::from_config(&pm.config().get_package_manager_config("nixos"))
+                    .map_err(pacmagic::PacMagicError::ConfigError)?;
+            let report = nixos::init(
+                flake.as_deref(),
+                &settings,
+                &nixos::current_user()?,
+                cli.dry_run,
+            )?;
+            if !cli.dry_run {
+                for path in &report.created {
+                    println!("Created {}", path.display());
+                }
+            }
+            let dir = report.flake.display();
+            println!();
+            println!("To finish, by hand:");
+            println!(
+                "  1. Import the module from your NixOS configuration, e.g. in configuration.nix:"
+            );
+            println!("       imports = [ ./{} ];", nixos::MODULE_FILE);
+            println!("  2. Let the flake see the new files (it ignores untracked ones):");
+            println!(
+                "       git -C {} add {} {}",
+                dir,
+                nixos::PACKAGES_FILE,
+                nixos::MODULE_FILE
+            );
+            if flake.is_some() {
+                println!("  3. Tell pacmagic where the flake is, in its config.toml:");
+                println!("       [package_managers.nixos]");
+                println!("       flake = \"{}\"", dir);
+            }
         }
 
         Commands::Owns { file_or_command } => {

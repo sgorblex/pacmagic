@@ -89,3 +89,18 @@ extra_flags = []
 enabled = true
 use_sudo = false
 extra_flags = []
+
+[package_managers.nixos]
+enabled = true
+use_sudo = true
+extra_flags = []
+# The system flake's directory (default: where /etc/nixos/flake.nix points)
+# flake = "~/nixos"
+# The nixosConfigurations attribute (default: the hostname)
+# host = "myhost"
+# Where installed packages go: "user" (users.users.<you>.packages) or "system"
+scope = "user"
+# How changes are applied: "switch", "boot", or "none" (only edit the package list)
+apply = "switch"
+# Flake inputs `update` and `upgrade-all` move
+update_inputs = ["nixpkgs"]

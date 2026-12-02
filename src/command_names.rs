@@ -13,6 +13,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "detect",
     "completions",
     "init-config",
+    "init-nixos",
     "owns",
     "distro",
     "rolling-release",

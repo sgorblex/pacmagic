@@ -1,9 +1,11 @@
 pub mod apt;
 pub mod brew;
+pub mod nixos;
 pub mod pacman;
 pub mod paru;
 pub mod winget;
 
+use crate::config::Config;
 use crate::core::{PacMagicError, PackageManager, Result};
 use std::sync::Arc;
 
@@ -21,9 +23,24 @@ impl AdapterRegistry {
             Arc::new(paru::Paru::new()),
             Arc::new(brew::Brew::new()),
             Arc::new(winget::Winget::new()),
+            Arc::new(nixos::Nixos::new()),
         ];
 
         Self { adapters }
+    }
+
+    /// Create a registry whose adapters read their `[package_managers.<name>]`
+    /// settings from `config`
+    pub fn from_config(config: &Config) -> Self {
+        let mut registry = Self::new();
+        for adapter in &mut registry.adapters {
+            if adapter.name() == "nixos" {
+                *adapter = Arc::new(nixos::Nixos::from_config(
+                    &config.get_package_manager_config("nixos"),
+                ));
+            }
+        }
+        registry
     }
 
     /// Get all registered adapters

@@ -21,13 +21,13 @@ impl PacMagic {
     /// Create a new PacMagic instance with default configuration
     pub fn new() -> Result<Self> {
         let config = Config::load()?;
-        let registry = AdapterRegistry::new();
+        let registry = AdapterRegistry::from_config(&config);
         Ok(Self { config, registry })
     }
 
     /// Create a new PacMagic instance with custom configuration
     pub fn with_config(config: Config) -> Self {
-        let registry = AdapterRegistry::new();
+        let registry = AdapterRegistry::from_config(&config);
         Self { config, registry }
     }
 

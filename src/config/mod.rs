@@ -345,6 +345,18 @@ impl Config {
             out.push_str("# use_sudo = true\n\n");
             out.push_str("# Extra flags always passed to this package manager's commands\n");
             out.push_str("# extra_flags = []\n");
+            if *pm == "nixos" {
+                out.push_str("\n# The system flake's directory (default: where /etc/nixos/flake.nix points)\n");
+                out.push_str("# flake = \"~/nixos\"\n\n");
+                out.push_str("# The nixosConfigurations attribute (default: the hostname)\n");
+                out.push_str("# host = \"myhost\"\n\n");
+                out.push_str("# Where installed packages go: \"user\" (users.users.<you>.packages) or \"system\"\n");
+                out.push_str("# scope = \"user\"\n\n");
+                out.push_str("# How changes are applied: \"switch\", \"boot\", or \"none\" (only edit the list)\n");
+                out.push_str("# apply = \"switch\"\n\n");
+                out.push_str("# Flake inputs that update and upgrade-all move\n");
+                out.push_str("# update_inputs = [\"nixpkgs\"]\n");
+            }
         }
 
         out

@@ -40,6 +40,7 @@ PacMagic uses a trait-based plugin architecture:
 - **Paru** (Arch Linux AUR helper)
 - **Homebrew** (macOS)
 - **Winget** (Windows)
+- **NixOS** (flake-based system configurations; see [NixOS](#nixos))
 
 ## Design Principles
 
@@ -103,6 +104,24 @@ pacmagic init-config
 Edit `~/.config/pacmagic/config.toml` (Linux) or `~/Library/Application Support/pacmagic/config.toml` (macOS) to customize behavior.
 
 Set `no_confirm = true` under `[general]` to skip confirmation prompts by default; `--confirm` keeps them for a single run. On paru this also skips AUR review prompts, so PKGBUILDs get built unreviewed. Auto-confirming also answers yes to the `update-and-ask` upgrade prompt.
+
+### NixOS
+
+On NixOS, pacmagic installs by editing the system configuration rather than running an imperative command. It keeps the packages it manages in `pacmagic-packages.json` at the root of your system flake and applies each change with one `nixos-rebuild switch`. It never edits your own Nix files and runs no git command that writes. Set it up once:
+
+```bash
+pacmagic init-nixos           # or: pacmagic init-nixos --flake ~/nixos
+```
+
+This creates `pacmagic-packages.json` and the `pacmagic.nix` module that reads it, next to `flake.nix` (by default where `/etc/nixos/flake.nix` points), then prints the steps left to you: add `./pacmagic.nix` to your configuration's `imports`, `git add` both files (a flake ignores untracked files), and, with `--flake`, set `flake` in your config. Rebuilds use `nixos-rebuild --sudo`, which needs NixOS 25.05 or later.
+
+- `install` checks each name against your flake's own nixpkgs before changing anything, skips packages already declared elsewhere in your configuration, and rebuilds once per command. Names are attribute paths: `ripgrep`, `python3Packages.requests`.
+- `remove` only removes packages pacmagic installed; for anything else it points to where it is declared.
+- `list` shows the packages pacmagic manages.
+- `update` runs `nix flake update` on the inputs in `update_inputs` (default `nixpkgs` only); `upgrade` with no packages also rebuilds. Upgrading a single package is not supported: versions follow the flake lock.
+- If a rebuild fails, the package list is restored.
+
+Packages go to your user (`users.users.<you>.packages`) by default; set `scope = "system"` under `[package_managers.nixos]` for `environment.systemPackages`, or `apply = "boot"`/`"none"` to change how changes are applied. See `config.example.toml`. Channel-based (non-flake) systems are not supported yet.
 
 ### Shell Completions
 
