@@ -91,7 +91,7 @@ pacmagic list --user
 pacmagic upgrade --noconfirm
 ```
 
-`--official`/`--user` apply to `install`, `upgrade`, `search`, `list` and `info`, and are ignored by other commands. Support depends on the package manager: paru supports both everywhere; pacman supports `--official` everywhere and `--user` only for `list` (foreign packages). apt, brew and winget don't support them yet.
+`--official`/`--user` apply to `install`, `upgrade`, `search`, `list` and `info`, and are ignored by other commands. Support depends on the package manager: paru supports both everywhere; pacman supports `--official` everywhere and `--user` only for `list` (foreign packages). apt, brew, winget and nixos don't support them yet.
 
 ### Configuration
 
@@ -119,6 +119,9 @@ This creates `pacmagic-packages.json` and the `pacmagic.nix` module that reads i
 - `remove` only removes packages pacmagic installed; for anything else it points to where it is declared.
 - `list` shows the packages pacmagic manages.
 - `update` runs `nix flake update` on the inputs in `update_inputs` (default `nixpkgs` only); `upgrade` with no packages also rebuilds. Upgrading a single package is not supported: versions follow the flake lock.
+- `search` uses the nixpkgs your flake pins (the first search evaluates all of it and can take a minute); its terms are regular expressions. `info` and `files` work on any package, installed or not; `files` may download or build it first. `owns` names the store path a file or command comes from, like `ripgrep-14.1.1`.
+- `clean` (and `autoremove`, since Nix never leaves orphaned dependencies) runs `nix store gc`. It keeps old generations so you can still roll back; delete those yourself with `sudo nix-collect-garbage -d`.
+- `check` runs `nix flake check --no-build` on the system flake.
 - If a rebuild fails, the package list is restored.
 
 Packages go to your user (`users.users.<you>.packages`) by default; set `scope = "system"` under `[package_managers.nixos]` for `environment.systemPackages`, or `apply = "boot"`/`"none"` to change how changes are applied. See `config.example.toml`. Channel-based (non-flake) systems are not supported yet.
