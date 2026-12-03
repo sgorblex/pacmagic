@@ -4,7 +4,7 @@ Instructions for coding agents (Claude Code, Cursor, Codex, or others) working i
 
 ## What this is
 
-PacMagic is a Rust CLI + library that wraps native package managers (apt, pacman, paru, brew, winget) behind a single uniform interface (`pacmagic install neovim`, `pacmagic search python`, etc.), with a trait-based adapter architecture for adding more.
+PacMagic is a Rust CLI + library that wraps native package managers (apt, pacman, paru, brew, winget, NixOS) behind a single uniform interface (`pacmagic install neovim`, `pacmagic search python`, etc.), with a trait-based adapter architecture for adding more.
 
 ## Commands
 
@@ -54,7 +54,7 @@ Every adapter/module keeps its unit tests in an inline `#[cfg(test)] mod tests` 
 
 ### Adapters (`src/adapters/`)
 
-One file per package manager (`apt.rs`, `pacman.rs`, `paru.rs`, `brew.rs`, `winget.rs`), each a unit struct implementing `PackageManager`. `AdapterRegistry::new()` in `mod.rs` hardcodes the built-in adapter list; `auto_detect()` filters to `is_available()` adapters and picks the highest `priority()` (e.g. paru > pacman on Arch so AUR-capable tooling wins by default; apt priority depends on detecting `/etc/debian_version`). See `CONTRIBUTING.md` for the concrete steps and a code skeleton for adding a new adapter.
+One file per package manager (`apt.rs`, `pacman.rs`, `paru.rs`, `brew.rs`, `winget.rs`, `nixos.rs`), each implementing `PackageManager`; all are unit structs except `nixos`, which carries its config settings and edits a package list in the system flake instead of running an install command (see `ARCHITECTURE.md`). `AdapterRegistry::new()` in `mod.rs` hardcodes the built-in adapter list (`from_config()` hands adapters their settings); `auto_detect()` filters to `is_available()` adapters and picks the highest `priority()` (e.g. paru > pacman on Arch so AUR-capable tooling wins by default; apt priority depends on detecting `/etc/debian_version`). See `CONTRIBUTING.md` for the concrete steps and a code skeleton for adding a new adapter.
 
 ### Config (`src/config/mod.rs`)
 

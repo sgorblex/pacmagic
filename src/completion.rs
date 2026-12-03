@@ -171,7 +171,7 @@ fn generate_completions_impl(context: &CompletionContext) -> Vec<String> {
         (
             Some(
                 "update" | "list" | "clean" | "check" | "autoremove" | "detect" | "distro"
-                | "rolling-release" | "init-config",
+                | "rolling-release" | "init-config" | "init-nixos",
             ),
             _,
         ) => {

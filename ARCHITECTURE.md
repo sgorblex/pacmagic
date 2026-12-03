@@ -79,10 +79,18 @@ src/adapters/
 ├── pacman.rs       # Arch Linux pacman
 ├── paru.rs         # Arch Linux AUR helper (paru)
 ├── brew.rs         # macOS Homebrew
+├── nixos.rs        # NixOS: edits a package list in the system flake, then nixos-rebuild
 └── winget.rs       # Windows Package Manager
 ```
 
 Adapters are unit structs (`pub struct Apt;`) — no per-instance state. Each method builds a `std::process::Command` and runs it through a `CommandExecutor` (see below), never `Command::output()`/`status()` directly.
+
+The `nixos` adapter is the exception on both counts, because NixOS installs by changing the configuration rather than by running a command:
+
+- It holds its `[package_managers.nixos]` settings (flake, host, scope, apply, update inputs), handed over by `AdapterRegistry::from_config`, which `PacMagic::new`/`with_config` use.
+- Its side effect is a file write: it keeps the packages it manages in `pacmagic-packages.json` at the root of the system flake, read by a `pacmagic.nix` module that `pacmagic init-nixos` writes once. `CommandExecutor` cannot dry-run a file write, so the adapter checks `dry_run` itself and prints what it would change. It then applies the change with one `nixos-rebuild`, and restores the previous file if that fails.
+- It never edits hand-written Nix and runs no git command that writes; it only checks, read-only, that both files are tracked, since a flake ignores untracked files.
+- `update` moves only the flake inputs in `update_inputs` (default `nixpkgs`), never all of them, and per-package `upgrade` is unsupported: versions follow the flake lock.
 
 ### 4. Configuration Layer
 
@@ -137,10 +145,13 @@ pub enum PacMagicError {
     NoPackageManagerFound,
     PackageManagerNotAvailable(String),
     OperationNotSupported { pm: String, op: String },
+    SourceNotSupported { pm: String, op: String, package_source: String },
     ExecutionError(String),
     ConfigError(String),
     InvalidOperation(String),
     PackageNotFound(String),
+    SetupRequired(String),
+    NotManaged(String),
     PermissionDenied(String),
     IoError(#[from] std::io::Error),
     SerializationError(#[from] serde_json::Error),
