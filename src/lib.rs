@@ -274,10 +274,16 @@ impl PacMagic {
             Operation::List => {
                 let results = pm.list_installed(&options)?;
                 for pkg in results {
-                    println!("{} {}", pkg.name, pkg.version.as_deref().unwrap_or(""));
+                    let version = pkg.version.as_deref().unwrap_or("");
+                    match pkg.repository.as_deref().filter(|_| options.list_all) {
+                        // With --all, say where each package comes from
+                        Some(source) => println!("{} {} [{}]", pkg.name, version, source),
+                        None => println!("{} {}", pkg.name, version),
+                    }
                 }
                 Ok(())
             }
+            Operation::Adopt => pm.adopt(packages, &options),
             Operation::Info => pm.info(packages, &options),
             Operation::Clean => pm.clean(&options),
             Operation::Files => {

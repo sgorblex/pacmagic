@@ -349,6 +349,7 @@ impl Flake {
     description = safe (meta.description or null);
     homepage = safe (if builtins.isList homepage then lib.findFirst (_: true) null homepage else homepage);
     license = safe (lib.concatStringsSep ", " (map licenseName (lib.toList (meta.license or [ ]))));
+    out_path = p.outPath;
   }};
   describe = name: let
     found = builtins.tryEval (lib.attrByPath (lib.splitString "." name) null sys.pkgs);
@@ -388,6 +389,37 @@ in {{
 }
 
 impl Flake {
+    /// Evaluate `names`, failing unless the module is imported and every name
+    /// is a package the configuration can install
+    fn evaluate_installable(&self, names: &[&str], verbose: bool) -> Result<Evaluation> {
+        let evaluation = self.evaluate(names, verbose)?;
+        if !evaluation.imported {
+            return Err(self.not_imported());
+        }
+        let missing = evaluation.with_status(names, Status::Missing);
+        if !missing.is_empty() {
+            return Err(PacMagicError::PackageNotFound(missing.join(", ")));
+        }
+        let not_packages = evaluation.with_status(names, Status::NotAPackage);
+        if !not_packages.is_empty() {
+            return Err(PacMagicError::InvalidOperation(format!(
+                "Not packages but package sets: {} (name one package inside, like python3Packages.requests)",
+                not_packages.join(", ")
+            )));
+        }
+        let unavailable = evaluation.with_status(names, Status::Unavailable);
+        if !unavailable.is_empty() {
+            return Err(PacMagicError::ExecutionError(format!(
+                "Cannot be installed with the current configuration (removed, broken, or unfree/insecure \
+                 and not allowed): {}. Run `nix eval {}.pkgs.{}.drvPath` to see why",
+                unavailable.join(", "),
+                self.system_ref(),
+                unavailable[0]
+            )));
+        }
+        Ok(evaluation)
+    }
+
     fn not_imported(&self) -> PacMagicError {
         PacMagicError::SetupRequired(format!(
             "nixosConfigurations.{} does not import {}. Add ./{} to its imports \
@@ -420,6 +452,78 @@ struct PackageEvaluation {
     description: Option<String>,
     homepage: Option<String>,
     license: Option<String>,
+    /// What a hand declaration of the same package evaluates to
+    out_path: Option<String>,
+}
+
+impl Flake {
+    /// The packages the configuration's own files declare by hand (not
+    /// NixOS's defaults, not pacmagic's list), with the file declaring each
+    fn declared_by_hand(&self, verbose: bool) -> Result<Vec<HandDeclared>> {
+        // The definitions of the two package options, kept to those from files
+        // in this flake: the pacmagic module's own definition locates it
+        let apply = format!(
+            r#"sys: let
+  lib = sys.pkgs.lib;
+  unwrap = v:
+    if builtins.isAttrs v && v ? _type then
+      if v._type == "if" then (if v.condition then unwrap v.content else [ ])
+      else if v._type == "merge" then lib.concatMap unwrap v.contents
+      else if v._type == "order" || v._type == "override" then unwrap v.content
+      else [ ]
+    else [ v ];
+  packagesOf = v: lib.concatMap unwrap (lib.concatMap lib.toList (unwrap v));
+  module = lib.findFirst (d: baseNameOf d.file == "{module}") null
+    sys.options.environment.systemPackages.definitionsWithLocations;
+  # The flake's copy in the store, wherever in it the module is
+  root = lib.concatStringsSep "/" (lib.take 4 (lib.splitString "/" module.file));
+  own = d: lib.hasPrefix "${{root}}/" d.file && d.file != module.file;
+  systemDefs = map (d: {{ inherit (d) file; scope = "system"; packages = packagesOf d.value; }})
+    (builtins.filter own sys.options.environment.systemPackages.definitionsWithLocations);
+  userDefs = lib.concatMap (d:
+      lib.concatMap (u: lib.optional (u ? packages) {{ inherit (d) file; scope = "user"; packages = packagesOf u.packages; }})
+        (lib.concatMap (users: lib.concatMap unwrap (lib.attrValues users)) (unwrap d.value)))
+    (builtins.filter own sys.options.users.users.definitionsWithLocations);
+  describe = d: p: let
+    out = builtins.tryEval p.outPath;
+  in {{
+    inherit (d) scope;
+    file = lib.removePrefix "${{root}}/" d.file;
+    name = p.pname or (builtins.parseDrvName p.name).name;
+    version = p.version or "";
+    out_path = if out.success then out.value else null;
+  }};
+in
+  if module == null then null
+  else lib.concatMap (d: map (describe d) d.packages) (systemDefs ++ userDefs)"#,
+            module = MODULE_FILE
+        );
+
+        let mut cmd = Command::new("nix");
+        cmd.args(["eval", "--json", "--no-write-lock-file"])
+            .arg(self.system_ref())
+            .arg("--apply")
+            .arg(apply);
+        let output = CommandExecutor::new(false, verbose).execute_capture(cmd)?;
+        let declared: Option<Vec<HandDeclared>> = serde_json::from_str(&output)?;
+        let mut declared = declared.ok_or_else(|| self.not_imported())?;
+        declared.sort_by(|a, b| (&a.name, &a.file).cmp(&(&b.name, &b.file)));
+        declared.dedup();
+        Ok(declared)
+    }
+}
+
+/// A package the configuration declares outside pacmagic
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct HandDeclared {
+    /// The package's name (`pname`), not necessarily its attribute path
+    name: String,
+    version: String,
+    /// Relative to the flake root
+    file: String,
+    /// The option declaring it: `users.users.<name>.packages` is user
+    scope: Scope,
+    out_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -436,6 +540,20 @@ impl Evaluation {
             .filter(|n| self.packages.get(*n).map(|p| p.status) == Some(status))
             .collect()
     }
+}
+
+/// `packages` split into those pacmagic already manages and the rest, each
+/// once and in order
+fn split_managed<'a>(
+    managed: &ManagedPackages,
+    packages: &[&'a str],
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let mut seen = BTreeSet::new();
+    packages
+        .iter()
+        .copied()
+        .filter(|p| seen.insert(*p))
+        .partition(|p| managed.contains(p))
 }
 
 fn expand_tilde(path: &Path) -> PathBuf {
@@ -468,16 +586,7 @@ fn find_declarations(dir: &Path, name: &str) -> Vec<String> {
             if meta.is_dir() && !hidden {
                 walk(&path, root, name, found);
             } else if meta.is_file() && path.extension().is_some_and(|e| e == "nix") {
-                let Ok(contents) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                for (i, line) in contents.lines().enumerate() {
-                    let code = line.split('#').next().unwrap_or("");
-                    if contains_word(code, name) {
-                        let rel = path.strip_prefix(root).unwrap_or(&path);
-                        found.push(format!("{}:{}", rel.display(), i + 1));
-                    }
-                }
+                found.extend(declarations_in_file(&path, root, name));
             }
         }
     }
@@ -486,6 +595,21 @@ fn find_declarations(dir: &Path, name: &str) -> Vec<String> {
     walk(dir, dir, name, &mut found);
     found.truncate(5);
     found
+}
+
+/// The lines of one `.nix` file that mention `name` outside comments, as
+/// `file:line` relative to `root`
+fn declarations_in_file(path: &Path, root: &Path, name: &str) -> Vec<String> {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    contents
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| contains_word(line.split('#').next().unwrap_or(""), name))
+        .map(|(i, _)| format!("{}:{}", rel.display(), i + 1))
+        .collect()
 }
 
 /// Whether `word` occurs in `line` delimited by characters that cannot be part
@@ -745,15 +869,7 @@ impl PackageManager for Nixos {
         let before = flake.load_packages()?;
         flake.check_tracked(options.verbose)?;
 
-        let mut requested: Vec<&str> = Vec::new();
-        let mut managed: Vec<&str> = Vec::new();
-        for &package in packages {
-            if before.contains(package) {
-                managed.push(package);
-            } else if !requested.contains(&package) {
-                requested.push(package);
-            }
-        }
+        let (managed, requested) = split_managed(&before, packages);
         if !managed.is_empty() {
             if options.install_behavior == InstallBehavior::Abort {
                 return Err(PacMagicError::ExecutionError(format!(
@@ -769,32 +885,7 @@ impl PackageManager for Nixos {
             return Ok(());
         }
 
-        let evaluation = flake.evaluate(&requested, options.verbose)?;
-        if !evaluation.imported {
-            return Err(flake.not_imported());
-        }
-
-        let missing = evaluation.with_status(&requested, Status::Missing);
-        if !missing.is_empty() {
-            return Err(PacMagicError::PackageNotFound(missing.join(", ")));
-        }
-        let not_packages = evaluation.with_status(&requested, Status::NotAPackage);
-        if !not_packages.is_empty() {
-            return Err(PacMagicError::InvalidOperation(format!(
-                "Not packages but package sets: {} (name one package inside, like python3Packages.requests)",
-                not_packages.join(", ")
-            )));
-        }
-        let unavailable = evaluation.with_status(&requested, Status::Unavailable);
-        if !unavailable.is_empty() {
-            return Err(PacMagicError::ExecutionError(format!(
-                "Cannot be installed with the current configuration (removed, broken, or unfree/insecure \
-                 and not allowed): {}. Run `nix eval {}.pkgs.{}.drvPath` to see why",
-                unavailable.join(", "),
-                flake.system_ref(),
-                unavailable[0]
-            )));
-        }
+        let evaluation = flake.evaluate_installable(&requested, options.verbose)?;
         let declared = evaluation.with_status(&requested, Status::Declared);
         if !declared.is_empty() {
             if options.install_behavior == InstallBehavior::Abort {
@@ -901,18 +992,120 @@ impl PackageManager for Nixos {
         search_results(&output, self.name())
     }
 
-    fn list_installed(&self, _options: &OperationOptions) -> Result<Vec<Package>> {
-        // Only reads the JSON, so it stays fast enough for shell completion
-        let packages = self.flake()?.load_packages()?;
-        Ok(packages
+    fn list_installed(&self, options: &OperationOptions) -> Result<Vec<Package>> {
+        // Without --all this only reads the JSON, so it stays fast enough for
+        // shell completion
+        let flake = self.flake()?;
+        let mut packages: Vec<Package> = flake
+            .load_packages()?
             .iter()
             .map(|(scope, name)| {
-                let mut pkg =
-                    Package::new(name.clone(), self.name().to_string()).with_installed(true);
-                pkg.repository = Some(scope.to_string());
-                pkg
+                Package::new(name.clone(), self.name().to_string())
+                    .with_installed(true)
+                    .with_repository(format!("pacmagic, {}", scope))
             })
-            .collect())
+            .collect();
+        if options.list_all {
+            packages.extend(
+                flake
+                    .declared_by_hand(options.verbose)?
+                    .into_iter()
+                    .map(|d| {
+                        let mut pkg = Package::new(d.name, self.name().to_string())
+                            .with_installed(true)
+                            .with_repository(d.file);
+                        if !d.version.is_empty() {
+                            pkg = pkg.with_version(d.version);
+                        }
+                        pkg
+                    }),
+            );
+        }
+        Ok(packages)
+    }
+
+    fn adopt(&self, packages: &[&str], options: &OperationOptions) -> Result<()> {
+        for package in packages {
+            validate_attr_path(package)?;
+        }
+        let settings = self.settings()?;
+        let flake = self.flake()?;
+        let before = flake.load_packages()?;
+        flake.check_tracked(options.verbose)?;
+
+        let (managed, requested) = split_managed(&before, packages);
+        if !managed.is_empty() {
+            log::info!("Already managed by pacmagic: {}", managed.join(", "));
+        }
+        if requested.is_empty() {
+            return Ok(());
+        }
+
+        let evaluation = flake.evaluate_installable(&requested, options.verbose)?;
+        let by_hand = flake.declared_by_hand(options.verbose)?;
+
+        // Adopting takes over a declaration in the flake's own files, matched
+        // by store path since a file names the package by any expression
+        let mut after = before.clone();
+        let mut files: Vec<(&str, BTreeSet<&str>)> = Vec::new();
+        let mut not_declared = Vec::new();
+        for &package in &requested {
+            let out_path = evaluation
+                .packages
+                .get(package)
+                .and_then(|p| p.out_path.as_deref());
+            let declarations: Vec<&HandDeclared> = by_hand
+                .iter()
+                .filter(|d| out_path.is_some() && d.out_path.as_deref() == out_path)
+                .collect();
+            let Some(first) = declarations.first() else {
+                not_declared.push(package);
+                continue;
+            };
+            // Keep it where it was: declared for both, it goes where installs go
+            let scope = if declarations.iter().any(|d| d.scope == settings.scope) {
+                settings.scope
+            } else {
+                first.scope
+            };
+            after.insert(scope, package);
+            files.push((
+                package,
+                declarations.iter().map(|d| d.file.as_str()).collect(),
+            ));
+        }
+        if !not_declared.is_empty() {
+            return Err(PacMagicError::InvalidOperation(format!(
+                "Not declared in your configuration's own files, so there is nothing to adopt: {}",
+                not_declared.join(", ")
+            )));
+        }
+        self.write_and_rebuild(&flake, &before, &after, options)?;
+
+        // pacmagic never edits hand-written Nix: point at the line instead.
+        // Until it is deleted both places declare the package, which is harmless
+        println!(
+            "{} delete the old declarations by hand:",
+            if options.dry_run {
+                "Then"
+            } else {
+                "Adopted. Now"
+            }
+        );
+        for (package, files) in files {
+            let last = package.rsplit('.').next().unwrap_or(package);
+            let lines: Vec<String> = files
+                .iter()
+                .flat_map(|f| declarations_in_file(&flake.dir.join(f), &flake.dir, last))
+                .collect();
+            let locations = if lines.is_empty() {
+                files.into_iter().collect::<Vec<_>>()
+            } else {
+                lines.iter().map(String::as_str).collect()
+            };
+            println!("  {}: {}", package, locations.join(", "));
+        }
+        Ok(())
     }
 
     fn info(&self, packages: &[&str], options: &OperationOptions) -> Result<()> {
@@ -1262,6 +1455,7 @@ mod tests {
             description: Some(String::new()),
             homepage: None,
             license: Some("MIT".to_string()),
+            out_path: None,
         };
         assert_eq!(
             info_record("ripgrep", &package, "no"),
@@ -1323,6 +1517,45 @@ mod tests {
                 dir.path().join("root").display().to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn test_adopt_validates_before_touching_anything() {
+        let nixos = Nixos::new();
+        assert!(matches!(
+            nixos.adopt(&["a\"b"], &OperationOptions::default()),
+            Err(PacMagicError::InvalidOperation(_))
+        ));
+    }
+
+    #[test]
+    fn test_hand_declared_parses_null_as_not_imported() {
+        let parsed: Option<Vec<HandDeclared>> = serde_json::from_str("null").unwrap();
+        assert!(parsed.is_none());
+        let parsed: Option<Vec<HandDeclared>> = serde_json::from_str(
+            r#"[{"name": "mpv", "version": "0.42.0", "file": "configuration.nix",
+                 "scope": "user", "out_path": "/nix/store/x-mpv-0.42.0"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.unwrap(),
+            vec![HandDeclared {
+                name: "mpv".to_string(),
+                version: "0.42.0".to_string(),
+                file: "configuration.nix".to_string(),
+                scope: Scope::User,
+                out_path: Some("/nix/store/x-mpv-0.42.0".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_split_managed_dedups_in_order() {
+        let mut managed = ManagedPackages::default();
+        managed.insert(Scope::User, "mpv");
+        let (already, rest) = split_managed(&managed, &["vim", "mpv", "vim", "jq", "mpv"]);
+        assert_eq!(already, vec!["mpv"]);
+        assert_eq!(rest, vec!["vim", "jq"]);
     }
 
     #[test]
@@ -1441,8 +1674,8 @@ mod tests {
         assert_eq!(
             listed,
             vec![
-                ("bat".to_string(), Some("user".to_string())),
-                ("htop".to_string(), Some("system".to_string()))
+                ("bat".to_string(), Some("pacmagic, user".to_string())),
+                ("htop".to_string(), Some("pacmagic, system".to_string()))
             ]
         );
     }

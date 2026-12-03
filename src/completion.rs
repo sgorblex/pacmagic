@@ -188,6 +188,9 @@ fn generate_completions_impl(context: &CompletionContext) -> Vec<String> {
                 vec![]
             }
         }
+        // The packages to adopt are declared by hand, which only a slow
+        // evaluation could list
+        (Some("adopt"), _) => vec![],
         (Some("search"), _) => {
             vec![]
         }

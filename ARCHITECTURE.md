@@ -42,6 +42,10 @@ pub trait PackageManager: Send + Sync {
     fn check(&self, options: &OperationOptions) -> Result<()>;
     fn autoremove(&self, options: &OperationOptions) -> Result<()>;
     fn owns(&self, file_or_command: &str, options: &OperationOptions) -> Result<String>;
+
+    // Default: OperationNotSupported. Only nixos, which can tell packages it
+    // manages from those declared by hand, overrides it
+    fn adopt(&self, packages: &[&str], options: &OperationOptions) -> Result<()>;
 }
 ```
 
@@ -60,7 +64,7 @@ pub enum Operation {
 
 Each `Operation` carries its own canonical CLI name (e.g. `install`) via `default_aliases()`, which is also how `Config`'s user-defined aliases are validated and resolved. `default_aliases()` returns only that single canonical name — shorthand aliases (`i`, `rm`, ...) aren't built in; users add their own under `[aliases]`.
 
-`OperationOptions` carries the modifiers that affect behavior across all adapters: `no_confirm`, `use_sudo`, `verbose`, `dry_run`, `show_commands`, `install_behavior`, `extra_flags`, `force`, `source`.
+`OperationOptions` carries the modifiers that affect behavior across all adapters: `no_confirm`, `use_sudo`, `verbose`, `dry_run`, `show_commands`, `install_behavior`, `extra_flags`, `force`, `source`, `list_all` (`list --all`: also packages the package manager does not manage itself, which only nixos tells apart, and each package's source in brackets).
 
 `source` is a `PackageSource` (`Any`/`Official`/`User`, set by `--official`/`--user`) restricting which repositories an operation draws from (e.g. paru's `--repo`/`--aur`, or `-Qn`/`-Qm` for listing). It only applies to operations where `Operation::is_source_filterable()` is true (install, upgrade, upgrade-all, search, list, info); others ignore it. `PacMagic::execute` rejects a source the adapter's `supports_source()` doesn't accept with `SourceNotSupported`, and the pre-install update/upgrade always runs with `Any`, so restricting an install never causes a partial upgrade.
 

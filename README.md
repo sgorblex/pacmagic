@@ -117,7 +117,8 @@ This creates `pacmagic-packages.json` and the `pacmagic.nix` module that reads i
 
 - `install` checks each name against your flake's own nixpkgs before changing anything, skips packages already declared elsewhere in your configuration, and rebuilds once per command. Names are attribute paths: `ripgrep`, `python3Packages.requests`.
 - `remove` only removes packages pacmagic installed; for anything else it points to where it is declared.
-- `list` shows the packages pacmagic manages.
+- `list` shows the packages pacmagic manages; `list --all` adds those your configuration declares by hand, by package name (which is not always the attribute path) with the file declaring each.
+- `adopt <pkg>` moves a package declared by hand under pacmagic: it adds it to pacmagic's list (user or system, as it was declared), rebuilds, and prints the line to delete from your own files (until you do, both declare it, which is harmless). After that, `remove` works on it.
 - `update` runs `nix flake update` on the inputs in `update_inputs` (default `nixpkgs` only); `upgrade` with no packages also rebuilds. Upgrading a single package is not supported: versions follow the flake lock.
 - `search` uses the nixpkgs your flake pins (the first search evaluates all of it and can take a minute); its terms are regular expressions. `info` and `files` work on any package, installed or not; `files` may download or build it first. `owns` names the store path a file or command comes from, like `ripgrep-14.1.1`.
 - `clean` (and `autoremove`, since Nix never leaves orphaned dependencies) runs `nix store gc`. It keeps old generations so you can still roll back; delete those yourself with `sudo nix-collect-garbage -d`.

@@ -66,6 +66,16 @@ pub trait PackageManager: Send + Sync {
 
     /// Find which package owns a file or command
     fn owns(&self, file_or_command: &str, options: &OperationOptions) -> Result<String>;
+
+    /// Bring packages installed by other means under this package manager's
+    /// management. Only adapters that tell the two apart implement it
+    fn adopt(&self, packages: &[&str], options: &OperationOptions) -> Result<()> {
+        let _ = (packages, options);
+        Err(crate::core::error::PacMagicError::OperationNotSupported {
+            pm: self.name().to_string(),
+            op: Operation::Adopt.to_string(),
+        })
+    }
 }
 
 /// Extension trait for package managers with additional features

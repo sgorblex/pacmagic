@@ -177,6 +177,10 @@ pub enum Operation {
 
     /// Find which package owns a file or command
     Owns,
+
+    /// Bring packages installed by other means under the package manager's
+    /// management (only nixos: packages declared by hand in the configuration)
+    Adopt,
 }
 
 impl Operation {
@@ -196,6 +200,7 @@ impl Operation {
             Operation::Check,
             Operation::Autoremove,
             Operation::Owns,
+            Operation::Adopt,
         ]
     }
 
@@ -215,6 +220,7 @@ impl Operation {
             Operation::Check => &["check"],
             Operation::Autoremove => &["autoremove"],
             Operation::Owns => &["owns"],
+            Operation::Adopt => &["adopt"],
         }
     }
 
@@ -267,6 +273,7 @@ impl fmt::Display for Operation {
             Operation::Check => "check",
             Operation::Autoremove => "autoremove",
             Operation::Owns => "owns",
+            Operation::Adopt => "adopt",
         };
         write!(f, "{}", s)
     }
@@ -301,6 +308,10 @@ pub struct OperationOptions {
 
     /// Which repositories to draw packages from
     pub source: PackageSource,
+
+    /// `list`: also show installed packages the package manager does not
+    /// manage itself (only nixos lists more), and where each comes from
+    pub list_all: bool,
 }
 
 impl Default for OperationOptions {
@@ -315,6 +326,7 @@ impl Default for OperationOptions {
             extra_flags: Vec::new(),
             force: false,
             source: PackageSource::Any,
+            list_all: false,
         }
     }
 }
@@ -361,6 +373,11 @@ impl OperationOptions {
 
     pub fn with_source(mut self, source: PackageSource) -> Self {
         self.source = source;
+        self
+    }
+
+    pub fn with_list_all(mut self, value: bool) -> Self {
+        self.list_all = value;
         self
     }
 
@@ -483,7 +500,7 @@ mod tests {
         #[test]
         fn test_operation_all() {
             let all_ops = Operation::all();
-            assert_eq!(all_ops.len(), 13);
+            assert_eq!(all_ops.len(), 14);
             assert!(all_ops.contains(&Operation::Install));
             assert!(all_ops.contains(&Operation::Remove));
             assert!(all_ops.contains(&Operation::Update));
@@ -497,6 +514,7 @@ mod tests {
             assert!(all_ops.contains(&Operation::Check));
             assert!(all_ops.contains(&Operation::Autoremove));
             assert!(all_ops.contains(&Operation::Owns));
+            assert!(all_ops.contains(&Operation::Adopt));
         }
 
         #[test]
@@ -514,6 +532,7 @@ mod tests {
             assert_eq!(Operation::Check.default_aliases(), &["check"]);
             assert_eq!(Operation::Autoremove.default_aliases(), &["autoremove"]);
             assert_eq!(Operation::Owns.default_aliases(), &["owns"]);
+            assert_eq!(Operation::Adopt.default_aliases(), &["adopt"]);
         }
 
         #[test]
@@ -571,6 +590,7 @@ mod tests {
             assert_eq!(Operation::Check.to_string(), "check");
             assert_eq!(Operation::Autoremove.to_string(), "autoremove");
             assert_eq!(Operation::Owns.to_string(), "owns");
+            assert_eq!(Operation::Adopt.to_string(), "adopt");
         }
 
         #[test]
