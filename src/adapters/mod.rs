@@ -151,6 +151,26 @@ mod tests {
     }
 
     #[test]
+    fn test_only_nixos_adopts() {
+        use crate::core::{Operation, OperationOptions};
+
+        for pm in AdapterRegistry::new().all() {
+            assert_eq!(
+                pm.supports_operation(Operation::Adopt),
+                pm.name() == "nixos",
+                "{}",
+                pm.name()
+            );
+            if pm.name() != "nixos" {
+                assert!(matches!(
+                    pm.adopt(&["vim"], &OperationOptions::default()),
+                    Err(PacMagicError::OperationNotSupported { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn test_registry_auto_detect() {
         let registry = AdapterRegistry::new();
         let result = registry.auto_detect();

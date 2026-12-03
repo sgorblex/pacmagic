@@ -132,7 +132,12 @@ enum Commands {
     },
 
     /// List installed packages
-    List,
+    List {
+        /// Also list installed packages the package manager does not manage
+        /// itself (nixos: packages declared by hand in the configuration)
+        #[arg(long)]
+        all: bool,
+    },
 
     /// Show package information
     Info {
@@ -176,6 +181,12 @@ enum Commands {
         /// The system flake's directory (default: where /etc/nixos/flake.nix points)
         #[arg(long)]
         flake: Option<std::path::PathBuf>,
+    },
+
+    /// Manage packages declared by hand (nixos): add them to pacmagic's list
+    Adopt {
+        /// Packages to adopt
+        packages: Vec<String>,
     },
 
     /// Find which package owns a file or command
@@ -540,7 +551,8 @@ fn run(cli: Cli, default_command_used: bool) -> pacmagic::Result<()> {
             pm.execute(Operation::Search, &[&query], &options)?;
         }
 
-        Commands::List => {
+        Commands::List { all } => {
+            let options = options.clone().with_list_all(all);
             pm.execute(Operation::List, &[], &options)?;
         }
 
@@ -630,6 +642,11 @@ fn run(cli: Cli, default_command_used: bool) -> pacmagic::Result<()> {
 
         Commands::Owns { file_or_command } => {
             pm.execute(Operation::Owns, &[&file_or_command], &options)?;
+        }
+
+        Commands::Adopt { packages } => {
+            let packages: Vec<&str> = packages.iter().map(|s| s.as_str()).collect();
+            pm.execute(Operation::Adopt, &packages, &options)?;
         }
 
         Commands::Distro => {
