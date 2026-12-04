@@ -137,6 +137,11 @@ pub struct ManagedPackages {
     pub user: BTreeSet<String>,
     #[serde(default)]
     pub system: BTreeSet<String>,
+    /// The packages installed with `--unfree`: attribute path to the unfree
+    /// package names (`lib.getName`) it needs allowed, its own and those of
+    /// unfree dependencies, as nixpkgs' `allowUnfreePackages` matches them
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unfree: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ManagedPackages {
@@ -159,6 +164,7 @@ impl ManagedPackages {
     pub fn remove(&mut self, name: &str) -> bool {
         let in_user = self.user.remove(name);
         let in_system = self.system.remove(name);
+        self.unfree.remove(name);
         in_user || in_system
     }
 
@@ -349,23 +355,32 @@ impl Flake {
     description = safe (meta.description or null);
     homepage = safe (if builtins.isList homepage then lib.findFirst (_: true) null homepage else homepage);
     license = safe (lib.concatStringsSep ", " (map licenseName (lib.toList (meta.license or [ ]))));
-    out_path = p.outPath;
+    # What allowUnfreePackages matches
+    pname = safe (lib.getName p);
+    # Null while unfree and not allowed: then the derivation refuses to evaluate
+    out_path = safe p.outPath;
   }};
   describe = name: let
     found = builtins.tryEval (lib.attrByPath (lib.splitString "." name) null sys.pkgs);
+    isPackage = found.success && lib.isDerivation found.value;
+    unfree = isPackage && safe (found.value.meta.unfree or false) == true;
     status =
       if !found.success then "unavailable"
       else if found.value == null then "missing"
-      else if !(lib.isDerivation found.value) then "not-a-package"
-      else if !(builtins.tryEval found.value.drvPath).success then "unavailable"
+      else if !isPackage then "not-a-package"
+      else if !(builtins.tryEval found.value.drvPath).success then
+        (if unfree then "unfree" else "unavailable")
       else if builtins.elem found.value.outPath declared then "declared"
       else "ok";
   in
-    {{ inherit status; }}
-    // lib.optionalAttrs (status == "ok" || status == "declared") (details found.value);
+    {{ inherit status unfree; }}
+    // lib.optionalAttrs (builtins.elem status [ "ok" "declared" "unfree" ]) (details found.value);
 in {{
   imported = builtins.any (f: baseNameOf (toString f) == "{module}")
     sys.options.environment.systemPackages.files;
+  # nixpkgs.config.allowUnfreePackages, which adds to the user's own unfree
+  # settings, is NixOS 26.05 and later
+  unfree_list_supported = sys.pkgs.config ? allowUnfreePackages;
   packages = lib.genAttrs [ {names} ] describe;
 }}"#,
             module = MODULE_FILE,
@@ -390,8 +405,14 @@ in {{
 
 impl Flake {
     /// Evaluate `names`, failing unless the module is imported and every name
-    /// is a package the configuration can install
-    fn evaluate_installable(&self, names: &[&str], verbose: bool) -> Result<Evaluation> {
+    /// is a package the configuration can install: unfree ones only with
+    /// `allow_unfree`
+    fn evaluate_installable(
+        &self,
+        names: &[&str],
+        allow_unfree: bool,
+        verbose: bool,
+    ) -> Result<Evaluation> {
         let evaluation = self.evaluate(names, verbose)?;
         if !evaluation.imported {
             return Err(self.not_imported());
@@ -407,10 +428,18 @@ impl Flake {
                 not_packages.join(", ")
             )));
         }
+        let unfree = evaluation.with_status(names, Status::Unfree);
+        if !unfree.is_empty() && !allow_unfree {
+            return Err(PacMagicError::ExecutionError(format!(
+                "Unfree, and your configuration does not allow it: {}. To allow just these \
+                 packages, install them with --unfree",
+                unfree.join(", ")
+            )));
+        }
         let unavailable = evaluation.with_status(names, Status::Unavailable);
         if !unavailable.is_empty() {
             return Err(PacMagicError::ExecutionError(format!(
-                "Cannot be installed with the current configuration (removed, broken, or unfree/insecure \
+                "Cannot be installed with the current configuration (removed, broken, or insecure \
                  and not allowed): {}. Run `nix eval {}.pkgs.{}.drvPath` to see why",
                 unavailable.join(", "),
                 self.system_ref(),
@@ -418,6 +447,83 @@ impl Flake {
             )));
         }
         Ok(evaluation)
+    }
+
+    /// Fail unless pacmagic can allow unfree packages here: nixpkgs must have
+    /// `allowUnfreePackages`, and the module must set it
+    fn check_unfree_support(&self, evaluation: &Evaluation) -> Result<()> {
+        if !evaluation.unfree_list_supported {
+            return Err(PacMagicError::SetupRequired(
+                "--unfree needs nixpkgs.config.allowUnfreePackages, which is NixOS 26.05 and later. \
+                 On older nixpkgs, allow the package in your own configuration instead"
+                    .to_string(),
+            ));
+        }
+        let module = fs::read_to_string(self.module_path())?;
+        if !module_handles_unfree(&module) {
+            return Err(PacMagicError::SetupRequired(format!(
+                "{} predates --unfree. Run `pacmagic init-nixos` to update it",
+                self.module_path().display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The unfree package names each of `names` needs allowed to build: its
+    /// own and its unfree dependencies', except those the configuration
+    /// already allows. Evaluates the configuration again with every unfree
+    /// package allowed, tracing each that nixpkgs asks about
+    fn unfree_needed(
+        &self,
+        names: &[&str],
+        verbose: bool,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        const MARK: &str = "pacmagic-unfree:";
+        let mut needed = BTreeMap::new();
+        // One evaluation per package: traces do not say which package asked
+        for &name in names {
+            let apply = format!(
+                r#"sys: let
+  lib = sys.pkgs.lib;
+  # nixpkgs asks the predicate only about unfree packages its lists do not allow
+  own = sys.config.nixpkgs.config.allowUnfreePredicate or null;
+  probe = sys.extendModules {{
+    modules = [ {{
+      # Last, so it wins over the configuration's own predicate, which it calls
+      nixpkgs.config = lib.mkAfter {{
+        allowUnfreePredicate = pkg:
+          (builtins.isFunction own && own pkg)
+          || builtins.trace "{mark}${{lib.getName pkg}}" true;
+      }};
+    }} ];
+  }};
+in (builtins.tryEval (lib.getAttrFromPath (lib.splitString "." "{name}") probe.pkgs).drvPath).success"#,
+                mark = MARK,
+                name = name
+            );
+            let mut cmd = Command::new("nix");
+            cmd.args(["eval", "--json", "--no-write-lock-file"])
+                .arg(self.system_ref())
+                .arg("--apply")
+                .arg(apply);
+            let output = CommandExecutor::new(false, verbose).execute(cmd)?;
+            if !serde_json::from_slice::<bool>(&output.stdout)? {
+                return Err(PacMagicError::ExecutionError(format!(
+                    "{} cannot be installed even with unfree packages allowed (broken or insecure?). \
+                     Run `nix eval {}.pkgs.{}.drvPath` to see why",
+                    name,
+                    self.system_ref(),
+                    name
+                )));
+            }
+            let names: BTreeSet<String> = String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .filter_map(|l| l.split_once(MARK).map(|(_, n)| n.trim().to_string()))
+                .filter(|n| !n.is_empty())
+                .collect();
+            needed.insert(name.to_string(), names);
+        }
+        Ok(needed)
     }
 
     fn not_imported(&self) -> PacMagicError {
@@ -441,13 +547,19 @@ enum Status {
     Missing,
     /// An attribute set of packages, like `python3Packages`
     NotAPackage,
-    /// Removed, broken, or unfree/insecure and not allowed
+    /// Unfree, and not allowed by the configuration
+    Unfree,
+    /// Removed, broken, or insecure and not allowed
     Unavailable,
 }
 
 #[derive(Debug, Deserialize)]
 struct PackageEvaluation {
     status: Status,
+    /// Under an unfree license, allowed or not
+    unfree: bool,
+    /// The package name, which nixpkgs' unfree settings match
+    pname: Option<String>,
     version: Option<String>,
     description: Option<String>,
     homepage: Option<String>,
@@ -529,6 +641,7 @@ struct HandDeclared {
 #[derive(Debug, Deserialize)]
 struct Evaluation {
     imported: bool,
+    unfree_list_supported: bool,
     packages: HashMap<String, PackageEvaluation>,
 }
 
@@ -623,14 +736,18 @@ fn contains_word(line: &str, word: &str) -> bool {
     })
 }
 
-/// What `pacmagic init-nixos` created, for the caller to report
+/// What `pacmagic init-nixos` did, for the caller to report
 pub struct InitReport {
     pub flake: PathBuf,
+    /// Files it created: they still need importing and `git add`
     pub created: Vec<PathBuf>,
+    /// An unchanged module from an older pacmagic, rewritten to the current one
+    pub updated: Vec<PathBuf>,
+    /// A module changed by hand that lacks something pacmagic now needs: what
+    /// to add to it, since pacmagic never rewrites it
+    pub to_add_by_hand: Option<String>,
 }
 
-/// Write the empty packages file and the module that reads it into the system
-/// flake. Never overwrites, never edits other files, never runs git.
 /// The user `init` writes into the module: whoever ran pacmagic, through sudo
 /// or not
 pub fn current_user() -> Result<String> {
@@ -641,6 +758,11 @@ pub fn current_user() -> Result<String> {
         })
 }
 
+/// Set up the system flake: write the empty packages file and the module that
+/// reads it, whichever is missing. Run again, it brings a module pacmagic
+/// wrote and nobody changed up to date, since an older module lacks what newer
+/// pacmagic needs; a module changed by hand is never rewritten. Never edits
+/// other files, never runs git.
 pub fn init(
     flake_dir: Option<&Path>,
     settings: &NixosSettings,
@@ -653,18 +775,54 @@ pub fn init(
     }
     let flake = Flake::locate(&settings)?;
 
-    let existing: Vec<String> = [flake.packages_path(), flake.module_path()]
-        .iter()
-        .filter(|p| p.exists())
-        .map(|p| p.display().to_string())
-        .collect();
-    if !existing.is_empty() {
-        return Err(PacMagicError::InvalidOperation(format!(
-            "Already initialized, refusing to overwrite: {}",
-            existing.join(", ")
-        )));
+    let mut writes = Vec::new();
+    let mut created = Vec::new();
+    let mut updated = Vec::new();
+    let mut to_add_by_hand = None;
+
+    let packages_path = flake.packages_path();
+    if !packages_path.exists() {
+        writes.push((packages_path.clone(), ManagedPackages::default().to_json()?));
+        created.push(packages_path);
     }
 
+    let module_path = flake.module_path();
+    match fs::read_to_string(&module_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            check_user_name(user)?;
+            writes.push((module_path.clone(), module_source(user)));
+            created.push(module_path);
+        }
+        Err(e) => return Err(e.into()),
+        Ok(module) => match module_user(&module) {
+            // Written for the user it names: keep that user, not whoever runs this
+            Some(owner) if module == module_source(owner) => {}
+            Some(owner) if module == module_source_v1(owner) => {
+                writes.push((module_path.clone(), module_source(owner)));
+                updated.push(module_path);
+            }
+            _ if module_handles_unfree(&module) => {}
+            _ => to_add_by_hand = Some(UNFREE_SNIPPET.to_string()),
+        },
+    }
+
+    for (path, contents) in &writes {
+        if dry_run {
+            eprintln!("🔍 Would write {}", path.display());
+        } else {
+            fs::write(path, contents)?;
+        }
+    }
+
+    Ok(InitReport {
+        flake: flake.dir,
+        created,
+        updated,
+        to_add_by_hand,
+    })
+}
+
+fn check_user_name(user: &str) -> Result<()> {
     if user.is_empty()
         || !user
             .chars()
@@ -675,26 +833,57 @@ pub fn init(
             user
         )));
     }
-
-    let files = [
-        (flake.packages_path(), ManagedPackages::default().to_json()?),
-        (flake.module_path(), module_source(user)),
-    ];
-    for (path, contents) in &files {
-        if dry_run {
-            eprintln!("🔍 Would write {}", path.display());
-        } else {
-            fs::write(path, contents)?;
-        }
-    }
-
-    Ok(InitReport {
-        flake: flake.dir,
-        created: files.into_iter().map(|(p, _)| p).collect(),
-    })
+    Ok(())
 }
 
+/// The user a module pacmagic wrote installs packages for
+fn module_user(module: &str) -> Option<&str> {
+    let (_, rest) = module.split_once("users.users.\"")?;
+    let (user, _) = rest.split_once('"')?;
+    check_user_name(user).ok().map(|_| user)
+}
+
+/// Whether a module, maybe changed by hand, passes `--unfree` packages to nixpkgs
+fn module_handles_unfree(module: &str) -> bool {
+    module.contains("packages.unfree")
+}
+
+/// What a module changed by hand needs for `--unfree`, inside its `{ ... }`
+const UNFREE_SNIPPET: &str = r#"  nixpkgs.config = lib.mkIf ((packages.unfree or { }) != { }) {
+    allowUnfreePackages = lib.unique (lib.concatLists (lib.attrValues packages.unfree));
+  };"#;
+
+/// The module `init` writes. Never change a released version in place: `init`
+/// recognises an unchanged module by comparing it with each version, so add a
+/// new one and keep the old as `module_source_vN` for that comparison
 fn module_source(user: &str) -> String {
+    format!(
+        r#"# Packages installed with pacmagic. The list itself is {packages}, which
+# pacmagic edits. `pacmagic init-nixos` wrote this file, and updates it while it
+# is exactly as written; once you change it, it is yours and never rewritten.
+{{ lib, pkgs, ... }}:
+let
+  packages = builtins.fromJSON (builtins.readFile ./{packages});
+  resolve = name: lib.getAttrFromPath (lib.splitString "." name) pkgs;
+in
+{{
+  users.users."{user}".packages = map resolve (packages.user or [ ]);
+  environment.systemPackages = map resolve (packages.system or [ ]);
+  # Unfree packages installed with --unfree and their unfree dependencies, by
+  # package name. Adds to your own unfree settings: allowUnfreePackages lists
+  # merge, and allowUnfreePredicate allows what either allows. Only set when
+  # there is one, since a read-only pkgs refuses any nixpkgs.config
+{snippet}
+}}
+"#,
+        packages = PACKAGES_FILE,
+        user = user,
+        snippet = UNFREE_SNIPPET
+    )
+}
+
+/// The module from before `--unfree`
+fn module_source_v1(user: &str) -> String {
     format!(
         r#"# Packages installed with pacmagic. The list itself is {packages}, which
 # pacmagic edits; this file was written once by `pacmagic init-nixos` and is
@@ -885,7 +1074,8 @@ impl PackageManager for Nixos {
             return Ok(());
         }
 
-        let evaluation = flake.evaluate_installable(&requested, options.verbose)?;
+        let evaluation =
+            flake.evaluate_installable(&requested, options.allow_unfree, options.verbose)?;
         let declared = evaluation.with_status(&requested, Status::Declared);
         if !declared.is_empty() {
             if options.install_behavior == InstallBehavior::Abort {
@@ -901,8 +1091,41 @@ impl PackageManager for Nixos {
         }
 
         let mut after = before.clone();
-        for package in evaluation.with_status(&requested, Status::Ok) {
+        let mut unfree = Vec::new();
+        let mut free = Vec::new();
+        for package in requested {
+            let Some(evaluated) = evaluation.packages.get(package) else {
+                continue;
+            };
+            if !matches!(evaluated.status, Status::Ok | Status::Unfree) {
+                continue;
+            }
             after.insert(settings.scope, package);
+            if !options.allow_unfree {
+                continue;
+            }
+            if evaluated.unfree {
+                unfree.push(package);
+            } else {
+                free.push(package);
+            }
+        }
+        if !free.is_empty() {
+            log::info!(
+                "Not unfree, so --unfree changes nothing for: {}",
+                free.join(", ")
+            );
+        }
+        if !unfree.is_empty() {
+            flake.check_unfree_support(&evaluation)?;
+            for (package, mut names) in flake.unfree_needed(&unfree, options.verbose)? {
+                // Its own name even when the configuration already allows it,
+                // so it stays installable if that setting goes
+                if let Some(pname) = &evaluation.packages[&package].pname {
+                    names.insert(pname.clone());
+                }
+                after.unfree.insert(package, names);
+            }
         }
         if after == before {
             return Ok(());
@@ -1041,7 +1264,8 @@ impl PackageManager for Nixos {
             return Ok(());
         }
 
-        let evaluation = flake.evaluate_installable(&requested, options.verbose)?;
+        // An unfree package declared by hand is already allowed by hand
+        let evaluation = flake.evaluate_installable(&requested, false, options.verbose)?;
         let by_hand = flake.declared_by_hand(options.verbose)?;
 
         // Adopting takes over a declaration in the flake's own files, matched
@@ -1139,11 +1363,12 @@ impl PackageManager for Nixos {
                 Status::Unavailable => {
                     records.push(format!(
                         "{}: cannot be installed with the current configuration \
-                         (removed, broken, or unfree/insecure and not allowed)",
+                         (removed, broken, or insecure and not allowed)",
                         name
                     ));
                     continue;
                 }
+                Status::Unfree => "no (unfree and not allowed: install with --unfree)",
                 _ if managed.user.contains(name) => "yes, by pacmagic (user)",
                 _ if managed.system.contains(name) => "yes, by pacmagic (system)",
                 Status::Declared => "yes, declared outside pacmagic",
@@ -1369,6 +1594,16 @@ mod tests {
     #[test]
     fn test_module_quotes_the_user_name() {
         assert!(module_source("john.doe").contains("users.users.\"john.doe\".packages"));
+        assert_eq!(module_user(&module_source("john.doe")), Some("john.doe"));
+        assert_eq!(module_user(&module_source_v1("alice")), Some("alice"));
+        assert_eq!(module_user("{ }"), None);
+    }
+
+    #[test]
+    fn test_module_handles_unfree() {
+        assert!(module_handles_unfree(&module_source("alice")));
+        assert!(!module_handles_unfree(&module_source_v1("alice")));
+        assert!(module_source("alice").contains(UNFREE_SNIPPET));
     }
 
     #[test]
@@ -1436,6 +1671,39 @@ mod tests {
     }
 
     #[test]
+    fn test_managed_packages_unfree_round_trip_and_removal() {
+        let json = r#"{"user": ["steam"], "unfree": {"steam": ["steam", "steam-unwrapped"]}}"#;
+        let mut packages: ManagedPackages = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            packages.unfree["steam"],
+            BTreeSet::from(["steam".to_string(), "steam-unwrapped".to_string()])
+        );
+        assert_eq!(
+            serde_json::from_str::<ManagedPackages>(&packages.to_json().unwrap()).unwrap(),
+            packages
+        );
+        // Removing the package stops allowing what it needed
+        assert!(packages.remove("steam"));
+        assert_eq!(packages, ManagedPackages::default());
+    }
+
+    #[test]
+    fn test_evaluation_parses_unfree_status() {
+        let evaluation: Evaluation = serde_json::from_str(
+            r#"{"imported": true, "unfree_list_supported": true, "packages": {
+                "steam": {"status": "unfree", "unfree": true, "pname": "steam", "out_path": null},
+                "hello": {"status": "ok", "unfree": false, "pname": "hello", "out_path": "/nix/store/x-hello"}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluation.with_status(&["steam", "hello"], Status::Unfree),
+            ["steam"]
+        );
+        assert!(!evaluation.packages["hello"].unfree);
+    }
+
+    #[test]
     fn test_operation_support() {
         let nixos = Nixos::new();
         for &op in Operation::all() {
@@ -1451,6 +1719,8 @@ mod tests {
     fn test_info_record_skips_empty_fields() {
         let package = PackageEvaluation {
             status: Status::Ok,
+            unfree: false,
+            pname: None,
             version: Some("14.1.1".to_string()),
             description: Some(String::new()),
             homepage: None,
@@ -1646,7 +1916,46 @@ mod tests {
         assert!(module.contains("builtins.readFile ./pacmagic-packages.json"));
         assert!(module.contains("environment.systemPackages"));
 
-        assert!(init(Some(dir.path()), &settings, "alice", false).is_err());
+        // Run again, it changes nothing, and never touches the package list
+        fs::write(dir.path().join(PACKAGES_FILE), r#"{"user": ["bat"]}"#).unwrap();
+        let report = init(Some(dir.path()), &settings, "bob", false).unwrap();
+        assert!(report.created.is_empty() && report.updated.is_empty());
+        assert!(report.to_add_by_hand.is_none());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(PACKAGES_FILE)).unwrap(),
+            r#"{"user": ["bat"]}"#
+        );
+    }
+
+    #[test]
+    fn test_init_updates_only_an_unchanged_old_module() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("flake.nix"), "{}").unwrap();
+        fs::write(dir.path().join(PACKAGES_FILE), "{}").unwrap();
+        let settings = NixosSettings {
+            host: Some("box".to_string()),
+            ..NixosSettings::default()
+        };
+        let module = dir.path().join(MODULE_FILE);
+
+        // Written for alice: updated for alice, whoever runs init
+        fs::write(&module, module_source_v1("alice")).unwrap();
+        let report = init(Some(dir.path()), &settings, "bob", true).unwrap();
+        assert_eq!(report.updated, std::slice::from_ref(&module));
+        assert_eq!(
+            fs::read_to_string(&module).unwrap(),
+            module_source_v1("alice")
+        );
+        init(Some(dir.path()), &settings, "bob", false).unwrap();
+        assert_eq!(fs::read_to_string(&module).unwrap(), module_source("alice"));
+
+        // Changed by hand: left alone, with what to add
+        let changed = module_source_v1("alice").replace("[ ]", "[ \"git\" ]");
+        fs::write(&module, &changed).unwrap();
+        let report = init(Some(dir.path()), &settings, "alice", false).unwrap();
+        assert!(report.updated.is_empty());
+        assert_eq!(report.to_add_by_hand.as_deref(), Some(UNFREE_SNIPPET));
+        assert_eq!(fs::read_to_string(&module).unwrap(), changed);
     }
 
     #[test]

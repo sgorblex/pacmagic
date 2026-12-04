@@ -108,6 +108,11 @@ enum Commands {
     Install {
         /// Packages to install
         packages: Vec<String>,
+
+        /// Allow these packages if they are unfree (nixos: adds them to
+        /// nixpkgs.config.allowUnfreePackages through pacmagic.nix)
+        #[arg(long)]
+        unfree: bool,
     },
 
     /// Remove packages
@@ -524,8 +529,9 @@ fn run(cli: Cli, default_command_used: bool) -> pacmagic::Result<()> {
     };
 
     match command {
-        Commands::Install { packages } => {
+        Commands::Install { packages, unfree } => {
             let packages: Vec<&str> = packages.iter().map(|s| s.as_str()).collect();
+            let options = options.clone().with_allow_unfree(unfree);
             pm.execute(Operation::Install, &packages, &options)?;
         }
 
@@ -618,8 +624,31 @@ fn run(cli: Cli, default_command_used: bool) -> pacmagic::Result<()> {
                 for path in &report.created {
                     println!("Created {}", path.display());
                 }
+                for path in &report.updated {
+                    println!("Updated {}", path.display());
+                }
+            }
+            if let Some(snippet) = &report.to_add_by_hand {
+                println!(
+                    "{} was changed by hand, so pacmagic leaves it alone. For `install --unfree`, \
+                     add this inside its {{ ... }}:",
+                    nixos::MODULE_FILE
+                );
+                println!("{}", snippet);
+            }
+            if report.created.is_empty() {
+                if report.updated.is_empty() && report.to_add_by_hand.is_none() {
+                    println!("Already set up in {}", report.flake.display());
+                }
+                return Ok(());
             }
             let dir = report.flake.display();
+            let created: Vec<String> = report
+                .created
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
             println!();
             println!("To finish, by hand:");
             println!(
@@ -627,12 +656,7 @@ fn run(cli: Cli, default_command_used: bool) -> pacmagic::Result<()> {
             );
             println!("       imports = [ ./{} ];", nixos::MODULE_FILE);
             println!("  2. Let the flake see the new files (it ignores untracked ones):");
-            println!(
-                "       git -C {} add {} {}",
-                dir,
-                nixos::PACKAGES_FILE,
-                nixos::MODULE_FILE
-            );
+            println!("       git -C {} add {}", dir, created.join(" "));
             if flake.is_some() {
                 println!("  3. Tell pacmagic where the flake is, in its config.toml:");
                 println!("       [package_managers.nixos]");

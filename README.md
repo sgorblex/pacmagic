@@ -115,7 +115,10 @@ pacmagic init-nixos           # or: pacmagic init-nixos --flake ~/nixos
 
 This creates `pacmagic-packages.json` and the `pacmagic.nix` module that reads it, next to `flake.nix` (by default where `/etc/nixos/flake.nix` points), then prints the steps left to you: add `./pacmagic.nix` to your configuration's `imports`, `git add` both files (a flake ignores untracked files), and, with `--flake`, set `flake` in your config. Rebuilds use `nixos-rebuild --sudo`, which needs NixOS 25.05 or later.
 
+Run `pacmagic init-nixos` again after upgrading pacmagic: if a newer pacmagic needs more of the module and you have not changed `pacmagic.nix`, it updates it; if you have, it leaves it alone and prints what to add.
+
 - `install` checks each name against your flake's own nixpkgs before changing anything, skips packages already declared elsewhere in your configuration, and rebuilds once per command. Names are attribute paths: `ripgrep`, `python3Packages.requests`.
+- `install --unfree <pkg>` installs an unfree package your configuration does not allow, by allowing just that package and its unfree dependencies (`steam` also needs `steam-unwrapped`) through `nixpkgs.config.allowUnfreePackages`. That adds to your own `allowUnfreePackages` or `allowUnfreePredicate` rather than replacing it, and needs NixOS 26.05 or later. `remove` takes the allowance away again. Without `--unfree`, unfree packages are refused unless your configuration already allows them.
 - `remove` only removes packages pacmagic installed; for anything else it points to where it is declared.
 - `list` shows the packages pacmagic manages; `list --all` adds those your configuration declares by hand, by package name (which is not always the attribute path) with the file declaring each.
 - `adopt <pkg>` moves a package declared by hand under pacmagic: it adds it to pacmagic's list (user or system, as it was declared), rebuilds, and prints the line to delete from your own files (until you do, both declare it, which is harmless). After that, `remove` works on it.
