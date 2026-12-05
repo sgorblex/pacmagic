@@ -55,6 +55,28 @@ impl FromStr for InstallBehavior {
     }
 }
 
+/// How far `upgrade-all` reaches beyond the native upgrade's defaults
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpgradeReach {
+    /// Also upgrade what the native upgrade skips by default: paru's VCS
+    /// packages, brew's self-updating casks, winget's unknown versions
+    #[default]
+    Everything,
+
+    /// Run the plain native upgrade
+    Native,
+}
+
+impl fmt::Display for UpgradeReach {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            UpgradeReach::Everything => "everything",
+            UpgradeReach::Native => "native",
+        })
+    }
+}
+
 /// Which repositories an operation may draw packages from
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -317,6 +339,9 @@ pub struct OperationOptions {
     /// (only nixos needs it, and its `unfree` setting can also decide;
     /// elsewhere nothing stops installing them)
     pub allow_unfree: bool,
+
+    /// How far `upgrade-all` reaches beyond the native upgrade's defaults
+    pub upgrade_reach: UpgradeReach,
 }
 
 impl Default for OperationOptions {
@@ -333,6 +358,7 @@ impl Default for OperationOptions {
             source: PackageSource::Any,
             list_all: false,
             allow_unfree: false,
+            upgrade_reach: UpgradeReach::default(),
         }
     }
 }
@@ -389,6 +415,11 @@ impl OperationOptions {
 
     pub fn with_allow_unfree(mut self, value: bool) -> Self {
         self.allow_unfree = value;
+        self
+    }
+
+    pub fn with_upgrade_reach(mut self, reach: UpgradeReach) -> Self {
+        self.upgrade_reach = reach;
         self
     }
 

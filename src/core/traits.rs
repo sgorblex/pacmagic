@@ -1,4 +1,4 @@
-use super::{Operation, OperationOptions, Package, PackageSource, Result};
+use super::{Operation, OperationOptions, Package, PackageSource, Result, UpgradeGap};
 
 /// Core trait that all package manager adapters must implement
 pub trait PackageManager: Send + Sync {
@@ -66,6 +66,13 @@ pub trait PackageManager: Send + Sync {
 
     /// Find which package owns a file or command
     fn owns(&self, file_or_command: &str, options: &OperationOptions) -> Result<String>;
+
+    /// Installed packages that `upgrade-all` leaves behind (ones no source
+    /// offers, or that the configured reach skips), found after it ran
+    fn upgrade_gaps(&self, options: &OperationOptions) -> Result<Vec<UpgradeGap>> {
+        let _ = options;
+        Ok(Vec::new())
+    }
 
     /// Bring packages installed by other means under this package manager's
     /// management. Only adapters that tell the two apart implement it

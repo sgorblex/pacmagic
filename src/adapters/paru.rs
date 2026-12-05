@@ -1,6 +1,6 @@
 use crate::core::{
     CommandExecutor, InstallBehavior, Operation, OperationOptions, Package, PackageManager,
-    PackageSource, Result,
+    PackageSource, Result, UpgradeGap, UpgradeReach,
 };
 use std::process::Command;
 
@@ -33,6 +33,36 @@ impl Paru {
             PackageSource::User => Some("--aur"),
         }
     }
+}
+
+/// Suffixes of AUR packages built from a version-control checkout, which only
+/// `--devel` checks for new commits
+const VCS_SUFFIXES: &[&str] = &["-git", "-svn", "-hg", "-bzr", "-darcs", "-fossil", "-cvs"];
+
+/// What `upgrade-all` with this source and reach leaves among the foreign
+/// (AUR) packages
+fn foreign_gaps(
+    foreign: Vec<String>,
+    source: PackageSource,
+    reach: UpgradeReach,
+) -> Vec<UpgradeGap> {
+    foreign
+        .into_iter()
+        .filter_map(|name| {
+            if source == PackageSource::Official {
+                Some(UpgradeGap::new(name, "AUR packages, skipped by --official"))
+            } else if reach == UpgradeReach::Native
+                && VCS_SUFFIXES.iter().any(|s| name.ends_with(s))
+            {
+                Some(UpgradeGap::new(
+                    name,
+                    "VCS packages, only checked with upgrade_reach = \"everything\" (paru --devel)",
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 impl Default for Paru {
@@ -188,9 +218,23 @@ impl PackageManager for Paru {
 
         cmd.arg("-Su");
         cmd.args(Self::sync_source_flag(options.source));
+        // --devel checks AUR packages, which --repo leaves out
+        if options.upgrade_reach == UpgradeReach::Everything
+            && options.source != PackageSource::Official
+        {
+            cmd.arg("--devel");
+        }
         cmd.args(&options.extra_flags);
 
         executor.execute_interactive(cmd)
+    }
+
+    fn upgrade_gaps(&self, options: &OperationOptions) -> Result<Vec<UpgradeGap>> {
+        if options.source == PackageSource::User {
+            return Ok(Vec::new());
+        }
+        let foreign = super::pacman::foreign_packages(options.verbose)?;
+        Ok(foreign_gaps(foreign, options.source, options.upgrade_reach))
     }
 
     fn search(&self, query: &str, options: &OperationOptions) -> Result<Vec<Package>> {
@@ -455,5 +499,30 @@ mod tests {
             Some("--repo")
         );
         assert_eq!(Paru::sync_source_flag(PackageSource::User), Some("--aur"));
+    }
+
+    #[test]
+    fn test_foreign_gaps() {
+        let foreign = || vec!["zoom".to_string(), "neovim-git".to_string()];
+        let names =
+            |gaps: Vec<UpgradeGap>| -> Vec<String> { gaps.into_iter().map(|g| g.name).collect() };
+
+        assert!(foreign_gaps(foreign(), PackageSource::Any, UpgradeReach::Everything).is_empty());
+        assert_eq!(
+            names(foreign_gaps(
+                foreign(),
+                PackageSource::Any,
+                UpgradeReach::Native
+            )),
+            vec!["neovim-git"]
+        );
+        assert_eq!(
+            names(foreign_gaps(
+                foreign(),
+                PackageSource::Official,
+                UpgradeReach::Everything
+            )),
+            vec!["zoom", "neovim-git"]
+        );
     }
 }

@@ -10,7 +10,7 @@
 use crate::config::PackageManagerConfig;
 use crate::core::{
     CommandExecutor, InstallBehavior, Operation, OperationOptions, PacMagicError, Package,
-    PackageManager, Result,
+    PackageManager, Result, UpgradeGap,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -968,6 +968,35 @@ in
     )
 }
 
+/// The root flake's direct inputs that `update` does not move, each with how
+/// long ago it last moved, read from the text of `flake.lock`
+fn unmoved_inputs(lock: &str, update_inputs: &[String], now: u64) -> Result<Vec<UpgradeGap>> {
+    let lock: serde_json::Value = serde_json::from_str(lock)?;
+    let nodes = &lock["nodes"];
+    let root = lock["root"].as_str().unwrap_or("root");
+    let Some(inputs) = nodes[root]["inputs"].as_object() else {
+        return Ok(Vec::new());
+    };
+    let mut gaps: Vec<UpgradeGap> = inputs
+        .iter()
+        .filter(|(name, _)| !update_inputs.contains(name))
+        // An array is a `follows`: that input moves with the one it follows
+        .filter_map(|(name, node)| Some((name, node.as_str()?)))
+        .map(|(name, node)| {
+            let reason = match nodes[node]["locked"]["lastModified"].as_u64() {
+                Some(t) => format!(
+                    "flake input not in update_inputs, last moved {} days ago",
+                    now.saturating_sub(t) / 86_400
+                ),
+                None => "flake input not in update_inputs".to_string(),
+            };
+            UpgradeGap::new(name.clone(), reason)
+        })
+        .collect();
+    gaps.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(gaps)
+}
+
 pub struct Nixos {
     /// A bad settings section is kept as its error, so it fails only the
     /// nixos operations, not the construction of every adapter
@@ -1253,6 +1282,16 @@ impl PackageManager for Nixos {
         self.update(options)?;
         let flake = self.flake()?;
         self.rebuild(&flake, options)
+    }
+
+    fn upgrade_gaps(&self, _options: &OperationOptions) -> Result<Vec<UpgradeGap>> {
+        let settings = self.settings()?;
+        let lock = fs::read_to_string(self.flake()?.dir.join("flake.lock"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        unmoved_inputs(&lock, &settings.update_inputs, now)
     }
 
     fn search(&self, query: &str, options: &OperationOptions) -> Result<Vec<Package>> {
@@ -2136,6 +2175,37 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join(PACKAGES_FILE)).unwrap(),
             original
+        );
+    }
+
+    #[test]
+    fn test_unmoved_inputs() {
+        let lock = r#"{
+          "root": "root",
+          "version": 7,
+          "nodes": {
+            "root": { "inputs": {
+              "nixpkgs": "nixpkgs",
+              "home-manager": "home-manager",
+              "stable": "nixpkgs_2",
+              "follower": ["home-manager", "nixpkgs"]
+            } },
+            "nixpkgs": { "locked": { "lastModified": 1000000 } },
+            "home-manager": { "locked": { "lastModified": 1000000 } },
+            "nixpkgs_2": { "locked": {} }
+          }
+        }"#;
+        let now = 1000000 + 94 * 86_400 + 5;
+        let gaps = unmoved_inputs(lock, &["nixpkgs".to_string()], now).unwrap();
+        assert_eq!(
+            gaps,
+            vec![
+                UpgradeGap::new(
+                    "home-manager",
+                    "flake input not in update_inputs, last moved 94 days ago"
+                ),
+                UpgradeGap::new("stable", "flake input not in update_inputs"),
+            ]
         );
     }
 }

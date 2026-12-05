@@ -43,6 +43,10 @@ pub trait PackageManager: Send + Sync {
     fn autoremove(&self, options: &OperationOptions) -> Result<()>;
     fn owns(&self, file_or_command: &str, options: &OperationOptions) -> Result<String>;
 
+    // Default: none. Installed packages upgrade_all left behind, printed by
+    // PacMagic::execute after it (`upgrade_report`)
+    fn upgrade_gaps(&self, options: &OperationOptions) -> Result<Vec<UpgradeGap>>;
+
     // Default: OperationNotSupported. Only nixos, which can tell packages it
     // manages from those declared by hand, overrides it
     fn adopt(&self, packages: &[&str], options: &OperationOptions) -> Result<()>;
@@ -64,7 +68,7 @@ pub enum Operation {
 
 Each `Operation` carries its own canonical CLI name (e.g. `install`) via `default_aliases()`, which is also how `Config`'s user-defined aliases are validated and resolved. `default_aliases()` returns only that single canonical name — shorthand aliases (`i`, `rm`, ...) aren't built in; users add their own under `[aliases]`.
 
-`OperationOptions` carries the modifiers that affect behavior across all adapters: `no_confirm`, `use_sudo`, `verbose`, `dry_run`, `show_commands`, `install_behavior`, `extra_flags`, `force`, `source`, `list_all` (`list --all`: also packages the package manager does not manage itself, which only nixos tells apart, and each package's source in brackets), `allow_unfree` (`install --unfree`: only nixos refuses unfree packages by default, so other adapters ignore it).
+`OperationOptions` carries the modifiers that affect behavior across all adapters: `no_confirm`, `use_sudo`, `verbose`, `dry_run`, `show_commands`, `install_behavior`, `extra_flags`, `force`, `source`, `list_all` (`list --all`: also packages the package manager does not manage itself, which only nixos tells apart, and each package's source in brackets), `allow_unfree` (`install --unfree`: only nixos refuses unfree packages by default, so other adapters ignore it), `upgrade_reach` (an `UpgradeReach`: `Everything` adds the flags for what a native upgrade skips by default, paru's `--devel`, brew's `--greedy`, winget's `--include-unknown`; `Native` does not). `PacMagic::execute` sets `upgrade_reach` from config once the adapter is known (`Config::upgrade_reach_for`: the adapter's own setting, else `general.upgrade_reach`).
 
 `source` is a `PackageSource` (`Any`/`Official`/`User`, set by `--official`/`--user`) restricting which repositories an operation draws from (e.g. paru's `--repo`/`--aur`, or `-Qn`/`-Qm` for listing). It only applies to operations where `Operation::is_source_filterable()` is true (install, upgrade, upgrade-all, search, list, info); others ignore it. `PacMagic::execute` rejects a source the adapter's `supports_source()` doesn't accept with `SourceNotSupported`, and the pre-install update/upgrade always runs with `Any`, so restricting an install never causes a partial upgrade.
 
@@ -127,7 +131,7 @@ Default aliases (from `Operation::default_aliases()`) are always merged in on lo
 1. Validate package names / search query (`core::validation`) — this is the injection-prevention boundary, since adapters shell out to real package managers, and it runs before any adapter sees the input.
 2. Resolve the active `PackageManager` via `AdapterRegistry` (explicit `-p/--package-manager` flag or config, else highest-`priority()` available adapter).
 3. Confirm the adapter `supports_operation()` the requested `Operation`.
-4. For `Install`, first run the pre-update/upgrade policy (`handle_install_pre_update`), then dispatch to the adapter method matching the `Operation` variant.
+4. For `Install`, first run the pre-update/upgrade policy (`handle_install_pre_update`), then dispatch to the adapter method matching the `Operation` variant. After `UpgradeAll` (not after the pre-install upgrade, nor a dry run), if `upgrade_report` is on, print `upgrade_gaps()` grouped by reason; a failure there is only reported under `--verbose`, never failing the upgrade.
 
 `main.rs` additionally handles: CLI alias resolution (including multi-command aliases run sequentially), a default-command-when-no-args flow, and a fallback re-parse path that lets unrecognized flags pass through to the underlying package manager via `--pm-args`/trailing `--`.
 

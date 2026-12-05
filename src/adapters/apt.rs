@@ -1,5 +1,6 @@
 use crate::core::{
     CommandExecutor, InstallBehavior, Operation, OperationOptions, Package, PackageManager, Result,
+    UpgradeGap,
 };
 use std::process::Command;
 
@@ -29,6 +30,21 @@ impl Apt {
 
         cmd
     }
+}
+
+/// Installed packages that no configured source offers, from `apt list
+/// --installed`, which marks them `local`
+fn local_packages(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let flags = line.rsplit_once('[')?.1.strip_suffix(']')?;
+            if !flags.split(',').any(|f| f == "local") {
+                return None;
+            }
+            Some(line.split('/').next()?.to_string())
+        })
+        .collect()
 }
 
 impl Default for Apt {
@@ -188,6 +204,21 @@ impl PackageManager for Apt {
         cmd.args(&options.extra_flags);
 
         executor.execute_interactive(cmd)
+    }
+
+    fn upgrade_gaps(&self, options: &OperationOptions) -> Result<Vec<UpgradeGap>> {
+        let mut cmd = Command::new("apt");
+        cmd.args(["list", "--installed"]);
+        let output = CommandExecutor::new(false, options.verbose).execute_capture(cmd)?;
+        Ok(local_packages(&output)
+            .into_iter()
+            .map(|name| {
+                UpgradeGap::new(
+                    name,
+                    "no configured source offers them (a local .deb, or a removed source)",
+                )
+            })
+            .collect())
     }
 
     fn search(&self, query: &str, options: &OperationOptions) -> Result<Vec<Package>> {
@@ -390,5 +421,18 @@ mod tests {
         assert!(apt.supports_source(Operation::Install, PackageSource::Any));
         assert!(!apt.supports_source(Operation::Install, PackageSource::User));
         assert!(!apt.supports_source(Operation::Search, PackageSource::Official));
+    }
+
+    #[test]
+    fn test_local_packages() {
+        let output = "Listing... Done\n\
+            bash/noble,now 5.2.21-2ubuntu4 amd64 [installed]\n\
+            google-chrome-stable/now 120.0 amd64 [installed,local]\n\
+            libfoo/now 1.0 amd64 [installed,auto-removable,local]\n\
+            curl/noble-updates,now 8.5.0 amd64 [installed,automatic]\n";
+        assert_eq!(
+            local_packages(output),
+            vec!["google-chrome-stable", "libfoo"]
+        );
     }
 }
