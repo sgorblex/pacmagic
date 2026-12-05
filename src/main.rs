@@ -110,7 +110,7 @@ enum Commands {
         packages: Vec<String>,
 
         /// Allow these packages if they are unfree (nixos: adds them to
-        /// nixpkgs.config.allowUnfreePackages through pacmagic.nix)
+        /// nixpkgs.config.allowUnfreePackages; see its `unfree` setting)
         #[arg(long)]
         unfree: bool,
     },

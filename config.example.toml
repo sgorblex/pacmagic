@@ -104,3 +104,7 @@ scope = "user"
 apply = "switch"
 # Flake inputs `update` and `upgrade-all` move
 update_inputs = ["nixpkgs"]
+# Unfree packages your configuration does not allow: "flag" (only with
+# `install --unfree`), "allow" (always), "deny" (never, even with --unfree),
+# or "ask" (on each install that needs it; --unfree or --yes answer yes)
+unfree = "flag"

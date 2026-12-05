@@ -60,6 +60,21 @@ pub enum Apply {
     None,
 }
 
+/// Whether `install` may allow unfree packages the configuration does not
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Unfree {
+    /// Only with `install --unfree`
+    #[default]
+    Flag,
+    /// Always, as if every install had `--unfree`
+    Allow,
+    /// Never, even with `--unfree`
+    Deny,
+    /// Ask on each install that needs it (`--unfree` or `--yes` answer yes)
+    Ask,
+}
+
 /// The `[package_managers.nixos]` settings
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +99,10 @@ pub struct NixosSettings {
     /// may pin inputs that must only move one at a time
     #[serde(default = "default_update_inputs")]
     pub update_inputs: Vec<String>,
+
+    /// Whether `install` may allow unfree packages
+    #[serde(default)]
+    pub unfree: Unfree,
 }
 
 fn default_update_inputs() -> Vec<String> {
@@ -98,6 +117,7 @@ impl Default for NixosSettings {
             scope: Scope::default(),
             apply: Apply::default(),
             update_inputs: default_update_inputs(),
+            unfree: Unfree::default(),
         }
     }
 }
@@ -405,14 +425,9 @@ in {{
 
 impl Flake {
     /// Evaluate `names`, failing unless the module is imported and every name
-    /// is a package the configuration can install: unfree ones only with
-    /// `allow_unfree`
-    fn evaluate_installable(
-        &self,
-        names: &[&str],
-        allow_unfree: bool,
-        verbose: bool,
-    ) -> Result<Evaluation> {
+    /// is a package the configuration can install, or could once unfree
+    /// packages are allowed ([`Status::Unfree`], left to the caller)
+    fn evaluate_installable(&self, names: &[&str], verbose: bool) -> Result<Evaluation> {
         let evaluation = self.evaluate(names, verbose)?;
         if !evaluation.imported {
             return Err(self.not_imported());
@@ -428,14 +443,6 @@ impl Flake {
                 not_packages.join(", ")
             )));
         }
-        let unfree = evaluation.with_status(names, Status::Unfree);
-        if !unfree.is_empty() && !allow_unfree {
-            return Err(PacMagicError::ExecutionError(format!(
-                "Unfree, and your configuration does not allow it: {}. To allow just these \
-                 packages, install them with --unfree",
-                unfree.join(", ")
-            )));
-        }
         let unavailable = evaluation.with_status(names, Status::Unavailable);
         if !unavailable.is_empty() {
             return Err(PacMagicError::ExecutionError(format!(
@@ -447,6 +454,14 @@ impl Flake {
             )));
         }
         Ok(evaluation)
+    }
+
+    fn refuse_unfree(names: &[&str], hint: &str) -> PacMagicError {
+        PacMagicError::ExecutionError(format!(
+            "Unfree, and your configuration does not allow it: {}. {}",
+            names.join(", "),
+            hint
+        ))
     }
 
     /// Fail unless pacmagic can allow unfree packages here: nixpkgs must have
@@ -653,6 +668,56 @@ impl Evaluation {
             .filter(|n| self.packages.get(*n).map(|p| p.status) == Some(status))
             .collect()
     }
+}
+
+/// Whether this install allows unfree packages, as the `unfree` setting and
+/// `--unfree` decide; an error if `blocked`, the packages that need it, cannot
+/// be installed. With nothing blocked, only says whether to record unfree
+/// packages the configuration already allows
+fn unfree_allowed(policy: Unfree, options: &OperationOptions, blocked: &[&str]) -> Result<bool> {
+    let refuse = |hint: &str| Err(Flake::refuse_unfree(blocked, hint));
+    match policy {
+        Unfree::Deny if options.allow_unfree => Err(PacMagicError::ExecutionError(
+            "--unfree is turned off by unfree = \"deny\" under [package_managers.nixos]"
+                .to_string(),
+        )),
+        Unfree::Deny if !blocked.is_empty() => {
+            refuse("pacmagic does not allow them (unfree = \"deny\" in its config)")
+        }
+        Unfree::Deny => Ok(false),
+        Unfree::Allow => Ok(true),
+        _ if options.allow_unfree => Ok(true),
+        _ if blocked.is_empty() => Ok(false),
+        Unfree::Flag => refuse("To allow just these packages, install them with --unfree"),
+        Unfree::Ask => {
+            let question = format!(
+                "Unfree, and your configuration does not allow it: {}. Allow just these packages?",
+                blocked.join(", ")
+            );
+            if ask(&question, options)? {
+                Ok(true)
+            } else {
+                refuse("Declined")
+            }
+        }
+    }
+}
+
+/// Ask a yes/no question on the terminal; `--yes` answers yes, and a dry run no
+fn ask(question: &str, options: &OperationOptions) -> Result<bool> {
+    use std::io::Write;
+    if options.no_confirm {
+        return Ok(true);
+    }
+    if options.dry_run {
+        println!("[dry run] Would ask: {} [y/N]", question);
+        return Ok(false);
+    }
+    print!("{} [y/N]: ", question);
+    std::io::stdout().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    Ok(matches!(input.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
 /// `packages` split into those pacmagic already manages and the rest, each
@@ -1074,8 +1139,12 @@ impl PackageManager for Nixos {
             return Ok(());
         }
 
-        let evaluation =
-            flake.evaluate_installable(&requested, options.allow_unfree, options.verbose)?;
+        let evaluation = flake.evaluate_installable(&requested, options.verbose)?;
+        let allow_unfree = unfree_allowed(
+            settings.unfree,
+            options,
+            &evaluation.with_status(&requested, Status::Unfree),
+        )?;
         let declared = evaluation.with_status(&requested, Status::Declared);
         if !declared.is_empty() {
             if options.install_behavior == InstallBehavior::Abort {
@@ -1101,7 +1170,7 @@ impl PackageManager for Nixos {
                 continue;
             }
             after.insert(settings.scope, package);
-            if !options.allow_unfree {
+            if !allow_unfree {
                 continue;
             }
             if evaluated.unfree {
@@ -1110,7 +1179,7 @@ impl PackageManager for Nixos {
                 free.push(package);
             }
         }
-        if !free.is_empty() {
+        if !free.is_empty() && options.allow_unfree {
             log::info!(
                 "Not unfree, so --unfree changes nothing for: {}",
                 free.join(", ")
@@ -1264,8 +1333,15 @@ impl PackageManager for Nixos {
             return Ok(());
         }
 
-        // An unfree package declared by hand is already allowed by hand
-        let evaluation = flake.evaluate_installable(&requested, false, options.verbose)?;
+        let evaluation = flake.evaluate_installable(&requested, options.verbose)?;
+        // A package declared by hand that builds is allowed by hand already
+        let unfree = evaluation.with_status(&requested, Status::Unfree);
+        if !unfree.is_empty() {
+            return Err(Flake::refuse_unfree(
+                &unfree,
+                "Allow it in your own configuration first",
+            ));
+        }
         let by_hand = flake.declared_by_hand(options.verbose)?;
 
         // Adopting takes over a declaration in the flake's own files, matched
@@ -1556,6 +1632,32 @@ mod tests {
         assert_eq!(settings.scope, Scope::User);
         assert_eq!(settings.apply, Apply::Switch);
         assert_eq!(settings.update_inputs, vec!["nixpkgs"]);
+        assert_eq!(settings.unfree, Unfree::Flag);
+    }
+
+    #[test]
+    fn test_unfree_policy() {
+        let plain = OperationOptions::default();
+        let flag = OperationOptions::default().with_allow_unfree(true);
+        let yes = OperationOptions::default().with_no_confirm(true);
+        let dry = OperationOptions::default().with_dry_run(true);
+        let blocked = ["steam"];
+
+        // flag: only --unfree allows
+        assert!(unfree_allowed(Unfree::Flag, &plain, &blocked).is_err());
+        assert!(!unfree_allowed(Unfree::Flag, &plain, &[]).unwrap());
+        assert!(unfree_allowed(Unfree::Flag, &flag, &blocked).unwrap());
+        // allow: always
+        assert!(unfree_allowed(Unfree::Allow, &plain, &blocked).unwrap());
+        // deny: never, and --unfree is an error even with nothing blocked
+        assert!(unfree_allowed(Unfree::Deny, &plain, &blocked).is_err());
+        assert!(!unfree_allowed(Unfree::Deny, &plain, &[]).unwrap());
+        assert!(unfree_allowed(Unfree::Deny, &flag, &[]).is_err());
+        // ask: --unfree and --yes answer yes, a dry run no, and nothing to ask is no
+        assert!(unfree_allowed(Unfree::Ask, &flag, &blocked).unwrap());
+        assert!(unfree_allowed(Unfree::Ask, &yes, &blocked).unwrap());
+        assert!(unfree_allowed(Unfree::Ask, &dry, &blocked).is_err());
+        assert!(!unfree_allowed(Unfree::Ask, &plain, &[]).unwrap());
     }
 
     #[test]
@@ -1568,6 +1670,7 @@ mod tests {
             scope = "system"
             apply = "none"
             update_inputs = ["nixpkgs", "zen-browser"]
+            unfree = "ask"
             "#,
         )
         .unwrap();
@@ -1576,6 +1679,7 @@ mod tests {
         assert_eq!(settings.scope, Scope::System);
         assert_eq!(settings.apply, Apply::None);
         assert_eq!(settings.update_inputs, vec!["nixpkgs", "zen-browser"]);
+        assert_eq!(settings.unfree, Unfree::Ask);
     }
 
     #[test]

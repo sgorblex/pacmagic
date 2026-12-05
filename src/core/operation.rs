@@ -314,7 +314,8 @@ pub struct OperationOptions {
     pub list_all: bool,
 
     /// `install --unfree`: allow unfree packages, for these packages only
-    /// (only nixos needs it; elsewhere nothing stops installing them)
+    /// (only nixos needs it, and its `unfree` setting can also decide;
+    /// elsewhere nothing stops installing them)
     pub allow_unfree: bool,
 }
 
