@@ -80,6 +80,22 @@ impl Package {
     }
 }
 
+/// An installed package that `upgrade-all` could not upgrade, and why
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpgradeGap {
+    pub name: String,
+    pub reason: String,
+}
+
+impl UpgradeGap {
+    pub fn new(name: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

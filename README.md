@@ -105,6 +105,20 @@ Edit `~/.config/pacmagic/config.toml` (Linux) or `~/Library/Application Support/
 
 Set `no_confirm = true` under `[general]` to skip confirmation prompts by default; `--confirm` keeps them for a single run. On paru this also skips AUR review prompts, so PKGBUILDs get built unreviewed. Auto-confirming also answers yes to the `update-and-ask` upgrade prompt.
 
+### Upgrading everything
+
+`upgrade` with no packages upgrades everything the package manager can reach, including packages from third-party sources it already knows (PPAs and other apt sources, custom pacman repos, the AUR through paru, brew taps, winget sources). By default it also turns on what the native upgrade skips: paru's `--devel` (VCS packages such as `*-git`), brew's `--greedy` (casks that update themselves) and winget's `--include-unknown`. On paru, run `paru --gendb` once so it knows the commits of VCS packages installed before. Set `upgrade_reach = "native"` under `[general]`, or under one `[package_managers.<name>]`, to run the plain native upgrade instead.
+
+Afterwards pacmagic lists any installed packages it still could not upgrade, and why:
+
+```
+Not upgraded (3):
+  google-chrome-bin, zoom: foreign packages (AUR, or dropped from the repositories); pacman cannot upgrade them, paru can
+  home-manager: flake input not in update_inputs, last moved 94 days ago
+```
+
+It looks for packages no apt source offers (`[installed,local]`), foreign packages under pacman (or AUR packages under paru with `--official`), VCS packages, casks and unknown-version winget packages skipped by `upgrade_reach = "native"`, and NixOS flake inputs outside `update_inputs`. Set `upgrade_report = false` under `[general]` to turn the list off. There is none after `--dry-run`.
+
 ### NixOS
 
 On NixOS, pacmagic installs by editing the system configuration rather than running an imperative command. It keeps the packages it manages in `pacmagic-packages.json` at the root of your system flake and applies each change with one `nixos-rebuild switch`. It never edits your own Nix files and runs no git command that writes. Set it up once:
@@ -122,7 +136,7 @@ Run `pacmagic init-nixos` again after upgrading pacmagic: if a newer pacmagic ne
 - `remove` only removes packages pacmagic installed; for anything else it points to where it is declared.
 - `list` shows the packages pacmagic manages; `list --all` adds those your configuration declares by hand, by package name (which is not always the attribute path) with the file declaring each.
 - `adopt <pkg>` moves a package declared by hand under pacmagic: it adds it to pacmagic's list (user or system, as it was declared), rebuilds, and prints the line to delete from your own files (until you do, both declare it, which is harmless). After that, `remove` works on it.
-- `update` runs `nix flake update` on the inputs in `update_inputs` (default `nixpkgs` only); `upgrade` with no packages also rebuilds. Upgrading a single package is not supported: versions follow the flake lock.
+- `update` runs `nix flake update` on the inputs in `update_inputs` (default `nixpkgs` only); `upgrade` with no packages also rebuilds, then lists the other flake inputs it left where they were. Upgrading a single package is not supported: versions follow the flake lock.
 - `search` uses the nixpkgs your flake pins (the first search evaluates all of it and can take a minute); its terms are regular expressions. `info` and `files` work on any package, installed or not; `files` may download or build it first. `owns` names the store path a file or command comes from, like `ripgrep-14.1.1`.
 - `clean` (and `autoremove`, since Nix never leaves orphaned dependencies) runs `nix store gc`. It keeps old generations so you can still roll back; delete those yourself with `sudo nix-collect-garbage -d`.
 - `check` runs `nix flake check --no-build` on the system flake.

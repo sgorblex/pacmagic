@@ -1,5 +1,5 @@
 use crate::core::{CommandExecutor, InstallBehavior, Operation, OperationOptions, Package};
-use crate::core::{PacMagicError, PackageManager, Result};
+use crate::core::{PacMagicError, PackageManager, Result, UpgradeGap, UpgradeReach};
 use std::process::Command;
 
 pub struct Winget;
@@ -24,6 +24,29 @@ impl Winget {
             cmd.arg("--accept-package-agreements");
         }
     }
+}
+
+/// Ids listed in `with_unknown` (`winget upgrade --include-unknown`) but not
+/// in `plain` (`winget upgrade`)
+fn unknown_version_ids(with_unknown: &str, plain: &str) -> Vec<String> {
+    let ids = |output: &str| -> Vec<String> {
+        parse_table_rows(output)
+            .into_iter()
+            .filter(|row| {
+                // Package rows only: footers spill into the columns as words
+                let field = |c: &str| row.get(c).map(String::as_str).unwrap_or("");
+                [field("Id"), field("Available")]
+                    .iter()
+                    .all(|v| !v.is_empty() && !v.contains(char::is_whitespace))
+            })
+            .filter_map(|row| row.get("Id").cloned())
+            .collect()
+    };
+    let plain = ids(plain);
+    ids(with_unknown)
+        .into_iter()
+        .filter(|id| !plain.contains(id))
+        .collect()
 }
 
 pub(crate) fn parse_table_rows(output: &str) -> Vec<std::collections::HashMap<String, String>> {
@@ -292,9 +315,37 @@ impl PackageManager for Winget {
         cmd.arg("upgrade");
         Self::push_mutating_confirm_flags(&mut cmd, options);
         cmd.arg("--all");
+        if options.upgrade_reach == UpgradeReach::Everything {
+            cmd.arg("--include-unknown");
+        }
         cmd.args(&options.extra_flags);
 
         executor.execute_interactive(cmd)
+    }
+
+    fn upgrade_gaps(&self, options: &OperationOptions) -> Result<Vec<UpgradeGap>> {
+        if options.upgrade_reach == UpgradeReach::Everything {
+            return Ok(Vec::new());
+        }
+        let executor = CommandExecutor::new(false, options.verbose);
+        let upgradable = |include_unknown: bool| {
+            let mut cmd = Command::new("winget");
+            cmd.arg("upgrade");
+            Self::push_capture_mode_flags(&mut cmd, options);
+            if include_unknown {
+                cmd.arg("--include-unknown");
+            }
+            executor.execute_capture(cmd)
+        };
+        Ok(unknown_version_ids(&upgradable(true)?, &upgradable(false)?)
+            .into_iter()
+            .map(|id| {
+                UpgradeGap::new(
+                    id,
+                    "unknown installed version, only upgraded with upgrade_reach = \"everything\" (winget --include-unknown)",
+                )
+            })
+            .collect())
     }
 
     fn search(&self, query: &str, options: &OperationOptions) -> Result<Vec<Package>> {
@@ -431,5 +482,25 @@ mod tests {
         assert!(winget.supports_operation(Operation::Install));
         assert!(winget.supports_operation(Operation::Search));
         assert!(!winget.supports_operation(Operation::Owns));
+    }
+
+    #[test]
+    fn test_unknown_version_ids() {
+        let plain = "\
+Name   Id          Version Available Source
+-------------------------------------------
+Git    Git.Git     2.46.0  2.47.0    winget
+1 upgrades available.
+
+1 package(s) have version numbers that cannot be determined. Use --include-unknown to see all results.
+";
+        let with_unknown = "\
+Name   Id          Version Available Source
+-------------------------------------------
+Git    Git.Git     2.46.0  2.47.0    winget
+Zoom   Zoom.Zoom   Unknown 6.1.0     winget
+2 upgrades available.
+";
+        assert_eq!(unknown_version_ids(with_unknown, plain), vec!["Zoom.Zoom"]);
     }
 }

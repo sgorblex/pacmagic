@@ -1,4 +1,6 @@
-use crate::core::{InstallBehavior, InstallPreUpdateBehavior, Operation, PacMagicError, Result};
+use crate::core::{
+    InstallBehavior, InstallPreUpdateBehavior, Operation, PacMagicError, Result, UpgradeReach,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -118,6 +120,14 @@ pub struct GeneralConfig {
     /// Default command to run when pacmagic is invoked without arguments
     #[serde(default)]
     pub default_command: Option<String>,
+
+    /// How far `upgrade-all` reaches beyond the native upgrade's defaults
+    #[serde(default)]
+    pub upgrade_reach: UpgradeReach,
+
+    /// After `upgrade-all`, list the installed packages it left behind
+    #[serde(default = "default_true")]
+    pub upgrade_report: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +142,10 @@ pub struct PackageManagerConfig {
     /// Extra flags to always pass
     #[serde(default)]
     pub extra_flags: Vec<String>,
+
+    /// Overrides `general.upgrade_reach` for this package manager
+    #[serde(default)]
+    pub upgrade_reach: Option<UpgradeReach>,
 
     /// Additional configuration (package manager specific)
     #[serde(flatten)]
@@ -164,6 +178,8 @@ impl Default for GeneralConfig {
             install_behavior: default_install_behavior(),
             install_pre_update_behavior: default_install_pre_update_behavior(),
             default_command: None,
+            upgrade_reach: UpgradeReach::default(),
+            upgrade_report: true,
         }
     }
 }
@@ -174,6 +190,7 @@ impl Default for PackageManagerConfig {
             enabled: true,
             use_sudo: None,
             extra_flags: vec![],
+            upgrade_reach: None,
             extra: HashMap::new(),
         }
     }
@@ -314,6 +331,17 @@ impl Config {
             "# Command to run when pacmagic is invoked with no arguments (unset by default)\n",
         );
         out.push_str("# default_command = \"full-upgrade\"\n\n");
+        out.push_str(
+            "# How far upgrade-all reaches: \"everything\" also upgrades what the native\n",
+        );
+        out.push_str("# upgrade skips by default (paru --devel, brew --greedy, winget\n");
+        out.push_str("# --include-unknown); \"native\" runs the plain native upgrade\n");
+        out.push_str(&format!(
+            "# upgrade_reach = \"{}\"\n\n",
+            UpgradeReach::default()
+        ));
+        out.push_str("# After upgrade-all, list installed packages it could not upgrade\n");
+        out.push_str("# upgrade_report = true\n\n");
 
         out.push_str("# Command aliases: map short commands to operations, or to a list of\n");
         out.push_str("# operations to run in sequence for multi-command aliases. The defaults\n");
@@ -344,7 +372,14 @@ impl Config {
             );
             out.push_str("# use_sudo = true\n\n");
             out.push_str("# Extra flags always passed to this package manager's commands\n");
-            out.push_str("# extra_flags = []\n");
+            out.push_str("# extra_flags = []\n\n");
+            out.push_str(
+                "# How far upgrade-all reaches here (defaults to general.upgrade_reach if unset)\n",
+            );
+            out.push_str(&format!(
+                "# upgrade_reach = \"{}\"\n",
+                UpgradeReach::default()
+            ));
             if *pm == "nixos" {
                 out.push_str("\n# The system flake's directory (default: where /etc/nixos/flake.nix points)\n");
                 out.push_str("# flake = \"~/nixos\"\n\n");
@@ -418,6 +453,14 @@ impl Config {
     /// Get package manager configuration
     pub fn get_package_manager_config(&self, name: &str) -> PackageManagerConfig {
         self.package_managers.get(name).cloned().unwrap_or_default()
+    }
+
+    /// The `upgrade_reach` for a package manager: its own setting, else the general one
+    pub fn upgrade_reach_for(&self, name: &str) -> UpgradeReach {
+        self.package_managers
+            .get(name)
+            .and_then(|pm| pm.upgrade_reach)
+            .unwrap_or(self.general.upgrade_reach)
     }
 }
 
@@ -832,5 +875,27 @@ mod tests {
         let contents = fs::read_to_string(&config_path).unwrap();
         assert!(contents.contains("[package_managers.apt]"));
         toml::from_str::<toml::Value>(&contents).unwrap();
+    }
+
+    #[test]
+    fn test_upgrade_reach_per_package_manager() {
+        let config: Config = toml::from_str(
+            "[general]\nupgrade_reach = \"native\"\n\n\
+             [package_managers.brew]\nupgrade_reach = \"everything\"\n\n\
+             [package_managers.nixos]\nupgrade_reach = \"native\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.upgrade_reach_for("brew"), UpgradeReach::Everything);
+        assert_eq!(config.upgrade_reach_for("apt"), UpgradeReach::Native);
+        assert!(config.general.upgrade_report);
+        // A general key, so nixos's own strict settings never see it
+        assert!(!config
+            .get_package_manager_config("nixos")
+            .extra
+            .contains_key("upgrade_reach"));
+        assert_eq!(
+            Config::default().upgrade_reach_for("apt"),
+            UpgradeReach::Everything
+        );
     }
 }

@@ -7,7 +7,7 @@ pub use adapters::AdapterRegistry;
 pub use config::Config;
 pub use core::{
     InstallBehavior, InstallPreUpdateBehavior, Operation, OperationOptions, PacMagicError, Package,
-    PackageManager, PackageSource, Result,
+    PackageManager, PackageSource, Result, UpgradeGap, UpgradeReach,
 };
 pub use platform::PlatformDetector;
 
@@ -217,6 +217,23 @@ impl PacMagic {
         Ok(input.trim().to_lowercase() == "y" || input.trim().to_lowercase() == "yes")
     }
 
+    /// Print what `upgrade-all` left behind. Advisory: a failure to find out
+    /// never fails the upgrade that already succeeded
+    fn report_upgrade_gaps(&self, pm: &dyn PackageManager, options: &OperationOptions) {
+        match pm.upgrade_gaps(options) {
+            Ok(gaps) => {
+                if let Some(report) = format_upgrade_gaps(&gaps) {
+                    println!("{}", report);
+                }
+            }
+            Err(e) => {
+                if options.verbose {
+                    eprintln!("Could not check for packages left behind: {}", e);
+                }
+            }
+        }
+    }
+
     /// Execute an operation with the detected package manager
     pub fn execute(
         &self,
@@ -224,7 +241,6 @@ impl PacMagic {
         packages: &[&str],
         options: &OperationOptions,
     ) -> Result<()> {
-        let options = options.clone();
         if !packages.is_empty() && operation != Operation::Search {
             core::validate_package_names(packages)?;
         }
@@ -235,6 +251,9 @@ impl PacMagic {
         }
 
         let pm = self.detect_package_manager()?;
+        let options = options
+            .clone()
+            .with_upgrade_reach(self.config.upgrade_reach_for(pm.name()));
 
         if !pm.supports_operation(operation) {
             return Err(PacMagicError::OperationNotSupported {
@@ -262,7 +281,13 @@ impl PacMagic {
             Operation::Remove => pm.remove(packages, &options),
             Operation::Update => pm.update(&options),
             Operation::Upgrade => pm.upgrade(packages, &options),
-            Operation::UpgradeAll => pm.upgrade_all(&options),
+            Operation::UpgradeAll => {
+                pm.upgrade_all(&options)?;
+                if self.config.general.upgrade_report && !options.dry_run {
+                    self.report_upgrade_gaps(&*pm, &options);
+                }
+                Ok(())
+            }
             Operation::Search => {
                 let query = packages.first().unwrap_or(&"");
                 let results = pm.search(query, &options)?;
@@ -309,6 +334,26 @@ impl PacMagic {
             }
         }
     }
+}
+
+/// The report of what `upgrade-all` left behind, one line per reason, or
+/// `None` when it left nothing
+fn format_upgrade_gaps(gaps: &[UpgradeGap]) -> Option<String> {
+    if gaps.is_empty() {
+        return None;
+    }
+    let mut by_reason: Vec<(&str, Vec<&str>)> = Vec::new();
+    for gap in gaps {
+        match by_reason.iter_mut().find(|(r, _)| *r == gap.reason) {
+            Some((_, names)) => names.push(&gap.name),
+            None => by_reason.push((&gap.reason, vec![&gap.name])),
+        }
+    }
+    let mut out = format!("Not upgraded ({}):", gaps.len());
+    for (reason, names) in by_reason {
+        out.push_str(&format!("\n  {}: {}", names.join(", "), reason));
+    }
+    Some(out)
 }
 
 impl Default for PacMagic {
@@ -399,6 +444,20 @@ Foo                Foo.Bar                 3.0         3.1         winget
         assert_eq!(PacMagic::count_winget_upgrade_output(output_unicode_sep), 1);
     }
 
+    #[test]
+    fn test_format_upgrade_gaps_groups_by_reason() {
+        assert_eq!(format_upgrade_gaps(&[]), None);
+        let gaps = [
+            UpgradeGap::new("zoom", "foreign"),
+            UpgradeGap::new("home-manager", "stale input"),
+            UpgradeGap::new("slack", "foreign"),
+        ];
+        assert_eq!(
+            format_upgrade_gaps(&gaps).unwrap(),
+            "Not upgraded (3):\n  zoom, slack: foreign\n  home-manager: stale input"
+        );
+    }
+
     mod package_source_dispatch {
         use super::*;
         use std::sync::{Arc, Mutex};
@@ -407,6 +466,7 @@ Foo                Foo.Bar                 3.0         3.1         winget
         #[derive(Default)]
         struct RecordingPackageManager {
             calls: Mutex<Vec<(&'static str, PackageSource)>>,
+            reaches: Mutex<Vec<UpgradeReach>>,
         }
 
         impl RecordingPackageManager {
@@ -458,7 +518,12 @@ Foo                Foo.Bar                 3.0         3.1         winget
             }
 
             fn upgrade_all(&self, options: &OperationOptions) -> Result<()> {
+                self.reaches.lock().unwrap().push(options.upgrade_reach);
                 self.record("upgrade_all", options)
+            }
+
+            fn upgrade_gaps(&self, options: &OperationOptions) -> Result<Vec<UpgradeGap>> {
+                self.record("upgrade_gaps", options).map(|_| vec![])
             }
 
             fn search(&self, _query: &str, options: &OperationOptions) -> Result<Vec<Package>> {
@@ -518,6 +583,63 @@ Foo                Foo.Bar                 3.0         3.1         winget
                     ("update", PackageSource::Any),
                     ("upgrade_all", PackageSource::Any),
                     ("install", PackageSource::User),
+                ]
+            );
+        }
+
+        #[test]
+        fn test_upgrade_all_resolves_reach_and_reports() {
+            let pm = Arc::new(RecordingPackageManager::default());
+            let mut pacmagic = pacmagic_with(pm.clone());
+            pacmagic.config.general.upgrade_reach = UpgradeReach::Native;
+            pacmagic.config.package_managers.insert(
+                "recording".to_string(),
+                config::PackageManagerConfig {
+                    upgrade_reach: Some(UpgradeReach::Everything),
+                    ..Default::default()
+                },
+            );
+            // The caller's reach is overridden by the configured one
+            let options = OperationOptions::new().with_upgrade_reach(UpgradeReach::Native);
+
+            pacmagic
+                .execute(Operation::UpgradeAll, &[], &options)
+                .unwrap();
+
+            assert_eq!(*pm.reaches.lock().unwrap(), vec![UpgradeReach::Everything]);
+            assert_eq!(
+                pm.calls(),
+                vec![
+                    ("upgrade_all", PackageSource::Any),
+                    ("upgrade_gaps", PackageSource::Any),
+                ]
+            );
+        }
+
+        #[test]
+        fn test_no_upgrade_report_when_off_or_dry_run() {
+            let pm = Arc::new(RecordingPackageManager::default());
+            let mut pacmagic = pacmagic_with(pm.clone());
+            pacmagic.config.general.upgrade_report = false;
+
+            pacmagic
+                .execute(Operation::UpgradeAll, &[], &OperationOptions::new())
+                .unwrap();
+            // Nor is there a report after a dry run, whose upgrade did nothing
+            pacmagic.config.general.upgrade_report = true;
+            pacmagic
+                .execute(
+                    Operation::UpgradeAll,
+                    &[],
+                    &OperationOptions::new().with_dry_run(true),
+                )
+                .unwrap();
+
+            assert_eq!(
+                pm.calls(),
+                vec![
+                    ("upgrade_all", PackageSource::Any),
+                    ("upgrade_all", PackageSource::Any),
                 ]
             );
         }

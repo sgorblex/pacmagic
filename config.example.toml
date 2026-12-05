@@ -38,6 +38,14 @@ install_pre_update_behavior = "default"
 # If not set, pacmagic will show an error when run without arguments
 default_command = "full-upgrade"
 
+# How far upgrade-all reaches: "everything" also upgrades what the native
+# upgrade skips by default (paru --devel, brew --greedy, winget --include-unknown);
+# "native" runs the plain native upgrade. Can be overridden per package manager
+upgrade_reach = "everything"
+
+# After upgrade-all, list installed packages it could not upgrade, and why
+upgrade_report = true
+
 # Command aliases
 # Map short commands to operations
 # Aliases can be single operations or sequences of operations (arrays)
@@ -79,6 +87,7 @@ extra_flags = []
 enabled = true
 use_sudo = false
 extra_flags = []
+# upgrade_reach = "native"  # e.g. to skip --greedy for self-updating casks
 
 [package_managers.dnf]
 enabled = true

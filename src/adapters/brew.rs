@@ -1,6 +1,6 @@
 use crate::core::{
     CommandExecutor, InstallBehavior, Operation, OperationOptions, PacMagicError, Package,
-    PackageManager, Result,
+    PackageManager, Result, UpgradeGap, UpgradeReach,
 };
 use std::process::Command;
 
@@ -20,6 +20,17 @@ impl Brew {
 
         cmd
     }
+}
+
+/// Names in `greedy` but not in `plain`, one per line in each
+fn only_in(greedy: &str, plain: &str) -> Vec<String> {
+    let plain: std::collections::HashSet<&str> = plain.lines().map(str::trim).collect();
+    greedy
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !plain.contains(l))
+        .map(String::from)
+        .collect()
 }
 
 impl Default for Brew {
@@ -179,9 +190,36 @@ impl PackageManager for Brew {
         let mut cmd = self.build_command(options);
 
         cmd.arg("upgrade");
+        if options.upgrade_reach == UpgradeReach::Everything {
+            cmd.arg("--greedy");
+        }
         cmd.args(&options.extra_flags);
 
         executor.execute_interactive(cmd)
+    }
+
+    fn upgrade_gaps(&self, options: &OperationOptions) -> Result<Vec<UpgradeGap>> {
+        if options.upgrade_reach == UpgradeReach::Everything {
+            return Ok(Vec::new());
+        }
+        let executor = CommandExecutor::new(false, options.verbose);
+        let outdated = |greedy: bool| {
+            let mut cmd = Command::new("brew");
+            cmd.args(["outdated", "--cask", "--quiet"]);
+            if greedy {
+                cmd.arg("--greedy");
+            }
+            executor.execute_capture(cmd)
+        };
+        Ok(only_in(&outdated(true)?, &outdated(false)?)
+            .into_iter()
+            .map(|name| {
+                UpgradeGap::new(
+                    name,
+                    "casks that update themselves, only upgraded with upgrade_reach = \"everything\" (brew --greedy)",
+                )
+            })
+            .collect())
     }
 
     fn search(&self, query: &str, options: &OperationOptions) -> Result<Vec<Package>> {
@@ -366,5 +404,14 @@ mod tests {
         assert!(brew.supports_operation(Operation::Install));
         assert!(brew.supports_operation(Operation::Search));
         assert!(brew.supports_operation(Operation::Autoremove));
+    }
+
+    #[test]
+    fn test_only_in() {
+        assert_eq!(
+            only_in("firefox\nzoom\nslack\n", "firefox\n"),
+            vec!["zoom", "slack"]
+        );
+        assert!(only_in("", "").is_empty());
     }
 }

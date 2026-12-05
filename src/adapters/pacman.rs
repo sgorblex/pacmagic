@@ -1,6 +1,6 @@
 use crate::core::{
     CommandExecutor, InstallBehavior, Operation, OperationOptions, Package, PackageManager,
-    PackageSource, Result,
+    PackageSource, Result, UpgradeGap,
 };
 use std::process::Command;
 
@@ -40,6 +40,21 @@ impl Pacman {
 
         cmd
     }
+}
+
+/// Installed packages no sync repository offers: AUR packages, and those
+/// dropped from the repositories (`pacman -Qmq`)
+pub(crate) fn foreign_packages(verbose: bool) -> Result<Vec<String>> {
+    let mut cmd = Command::new("pacman");
+    cmd.arg("-Qmq");
+    // pacman exits 1 when there are none
+    let output = CommandExecutor::new(false, verbose).execute_capture_accepting(cmd, &[1])?;
+    Ok(output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
 }
 
 impl Default for Pacman {
@@ -203,6 +218,13 @@ impl PackageManager for Pacman {
         cmd.args(&options.extra_flags);
 
         executor.execute_interactive(cmd)
+    }
+
+    fn upgrade_gaps(&self, options: &OperationOptions) -> Result<Vec<UpgradeGap>> {
+        Ok(foreign_packages(options.verbose)?
+            .into_iter()
+            .map(|name| UpgradeGap::new(name, "foreign packages (AUR, or dropped from the repositories); pacman cannot upgrade them, paru can"))
+            .collect())
     }
 
     fn search(&self, query: &str, options: &OperationOptions) -> Result<Vec<Package>> {
