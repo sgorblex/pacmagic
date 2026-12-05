@@ -355,7 +355,12 @@ impl Config {
                 out.push_str("# How changes are applied: \"switch\", \"boot\", or \"none\" (only edit the list)\n");
                 out.push_str("# apply = \"switch\"\n\n");
                 out.push_str("# Flake inputs that update and upgrade-all move\n");
-                out.push_str("# update_inputs = [\"nixpkgs\"]\n");
+                out.push_str("# update_inputs = [\"nixpkgs\"]\n\n");
+                out.push_str(
+                    "# Unfree packages your configuration does not allow: \"flag\" (only with\n",
+                );
+                out.push_str("# install --unfree), \"allow\", \"deny\", or \"ask\"\n");
+                out.push_str("# unfree = \"flag\"\n");
             }
         }
 

@@ -312,6 +312,11 @@ pub struct OperationOptions {
     /// `list`: also show installed packages the package manager does not
     /// manage itself (only nixos lists more), and where each comes from
     pub list_all: bool,
+
+    /// `install --unfree`: allow unfree packages, for these packages only
+    /// (only nixos needs it, and its `unfree` setting can also decide;
+    /// elsewhere nothing stops installing them)
+    pub allow_unfree: bool,
 }
 
 impl Default for OperationOptions {
@@ -327,6 +332,7 @@ impl Default for OperationOptions {
             force: false,
             source: PackageSource::Any,
             list_all: false,
+            allow_unfree: false,
         }
     }
 }
@@ -378,6 +384,11 @@ impl OperationOptions {
 
     pub fn with_list_all(mut self, value: bool) -> Self {
         self.list_all = value;
+        self
+    }
+
+    pub fn with_allow_unfree(mut self, value: bool) -> Self {
+        self.allow_unfree = value;
         self
     }
 
