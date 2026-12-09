@@ -1,5 +1,6 @@
 pub mod apt;
 pub mod brew;
+pub mod nix_profile;
 pub mod nixos;
 pub mod pacman;
 pub mod paru;
@@ -24,6 +25,7 @@ impl AdapterRegistry {
             Arc::new(brew::Brew::new()),
             Arc::new(winget::Winget::new()),
             Arc::new(nixos::Nixos::new()),
+            Arc::new(nix_profile::NixProfile::new()),
         ];
 
         Self { adapters }
@@ -34,10 +36,18 @@ impl AdapterRegistry {
     pub fn from_config(config: &Config) -> Self {
         let mut registry = Self::new();
         for adapter in &mut registry.adapters {
-            if adapter.name() == "nixos" {
-                *adapter = Arc::new(nixos::Nixos::from_config(
-                    &config.get_package_manager_config("nixos"),
-                ));
+            match adapter.name() {
+                "nixos" => {
+                    *adapter = Arc::new(nixos::Nixos::from_config(
+                        &config.get_package_manager_config("nixos"),
+                    ));
+                }
+                "nix-profile" => {
+                    *adapter = Arc::new(nix_profile::NixProfile::from_config(
+                        &config.get_package_manager_config("nix-profile"),
+                    ));
+                }
+                _ => {}
             }
         }
         registry
@@ -127,6 +137,8 @@ mod tests {
         assert!(names.contains(&"paru"));
         assert!(names.contains(&"brew"));
         assert!(names.contains(&"winget"));
+        assert!(names.contains(&"nixos"));
+        assert!(names.contains(&"nix-profile"));
     }
 
     #[test]

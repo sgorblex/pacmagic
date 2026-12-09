@@ -108,3 +108,11 @@ update_inputs = ["nixpkgs"]
 # `install --unfree`), "allow" (always), "deny" (never, even with --unfree),
 # or "ask" (on each install that needs it; --unfree or --yes answer yes)
 unfree = "flag"
+
+[package_managers.nix-profile]
+enabled = true
+use_sudo = false
+extra_flags = []
+# The flake packages are installed and searched from: "nixpkgs" from the flake
+# registry, or any flake reference such as "github:NixOS/nixpkgs/nixos-unstable"
+flake = "nixpkgs"

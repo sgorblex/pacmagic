@@ -1555,7 +1555,7 @@ struct SearchHit {
 }
 
 /// Turn `nix search --json` output into packages named by attribute path
-fn search_results(json: &str, manager: &str) -> Result<Vec<Package>> {
+pub(crate) fn search_results(json: &str, manager: &str) -> Result<Vec<Package>> {
     let hits: HashMap<String, SearchHit> = serde_json::from_str(json)?;
     let mut packages: Vec<Package> = hits
         .into_iter()
@@ -1574,14 +1574,18 @@ fn search_results(json: &str, manager: &str) -> Result<Vec<Package>> {
 
 /// The fields `info` prints for one package, skipping the ones nixpkgs leaves empty
 fn info_record(name: &str, package: &PackageEvaluation, installed: &str) -> String {
-    let fields = [
+    format_fields(&[
         ("Name", Some(name)),
         ("Version", package.version.as_deref()),
         ("Description", package.description.as_deref()),
         ("Homepage", package.homepage.as_deref()),
         ("License", package.license.as_deref()),
         ("Installed", Some(installed)),
-    ];
+    ])
+}
+
+/// `Label       : value` lines, skipping the empty values
+pub(crate) fn format_fields(fields: &[(&str, Option<&str>)]) -> String {
     fields
         .iter()
         .filter_map(|(label, value)| {
@@ -1594,14 +1598,14 @@ fn info_record(name: &str, package: &PackageEvaluation, installed: &str) -> Stri
 }
 
 /// The `name-version` part of the store path a file lives in
-fn store_package_name(path: &Path) -> Option<String> {
+pub(crate) fn store_package_name(path: &Path) -> Option<String> {
     let entry = path.strip_prefix("/nix/store").ok()?.components().next()?;
     let (_hash, name) = entry.as_os_str().to_str()?.split_once('-')?;
     Some(name.to_string())
 }
 
 /// Every file and symlink under `path`, without following symlinks
-fn list_files(path: &Path, files: &mut Vec<String>) {
+pub(crate) fn list_files(path: &Path, files: &mut Vec<String>) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };

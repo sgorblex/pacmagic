@@ -41,6 +41,7 @@ PacMagic uses a trait-based plugin architecture:
 - **Homebrew** (macOS)
 - **Winget** (Windows)
 - **NixOS** (flake-based system configurations; see [NixOS](#nixos))
+- **Nix profiles** (`nix profile`, on NixOS or any system with Nix; see [Nix profiles](#nix-profiles))
 
 ## Design Principles
 
@@ -129,6 +130,17 @@ Run `pacmagic init-nixos` again after upgrading pacmagic: if a newer pacmagic ne
 - If a rebuild fails, the package list is restored.
 
 Packages go to your user (`users.users.<you>.packages`) by default; set `scope = "system"` under `[package_managers.nixos]` for `environment.systemPackages`, or `apply = "boot"`/`"none"` to change how changes are applied. See `config.example.toml`. Channel-based (non-flake) systems are not supported yet.
+
+### Nix profiles
+
+The `nix-profile` package manager installs into your own Nix profile with `nix profile`, on NixOS or on any system with Nix 2.20 or later. It needs no setup (pacmagic enables the `nix-command` and `flakes` features for its own commands) and is chosen automatically only where no other package manager is available, so elsewhere ask for it: `pacmagic -p nix-profile install ripgrep`, or set `default_package_manager = "nix-profile"`.
+
+- Packages are attribute paths in the flake set by `flake` under `[package_managers.nix-profile]` (default `nixpkgs` from the flake registry): `ripgrep`, `python3Packages.requests`. `remove`, `upgrade` and `info` take either that path or the profile's own name for the package (`requests`), as `list` shows it.
+- `install` on a package already in the profile upgrades it instead of adding a second copy; `--install-behavior` changes that.
+- `install --unfree <pkg>` allows an unfree package. Upgrades always allow unfree packages, since they only touch what you installed; both run nix with `--impure`, which also reads your `~/.config/nixpkgs/config.nix`.
+- `update` refreshes the configured flake so the next upgrade sees its latest revision; `upgrade` with no packages runs `nix profile upgrade --all`, and each package follows the flake it was installed from.
+- `search` evaluates the whole flake, which takes a minute the first time. `files` lists an installed package's files, or downloads (or builds) one that is not installed. `owns` names the profile package a file or command comes from.
+- `clean` and `autoremove` run `nix store gc`, keeping old profile versions so you can roll back; `nix profile wipe-history` deletes them. `check` is not supported.
 
 ### Shell Completions
 
