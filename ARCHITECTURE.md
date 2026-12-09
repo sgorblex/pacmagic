@@ -64,7 +64,7 @@ pub enum Operation {
 
 Each `Operation` carries its own canonical CLI name (e.g. `install`) via `default_aliases()`, which is also how `Config`'s user-defined aliases are validated and resolved. `default_aliases()` returns only that single canonical name — shorthand aliases (`i`, `rm`, ...) aren't built in; users add their own under `[aliases]`.
 
-`OperationOptions` carries the modifiers that affect behavior across all adapters: `no_confirm`, `use_sudo`, `verbose`, `dry_run`, `show_commands`, `install_behavior`, `extra_flags`, `force`, `source`, `list_all` (`list --all`: also packages the package manager does not manage itself, which only nixos tells apart, and each package's source in brackets), `allow_unfree` (`install --unfree`: only nixos refuses unfree packages by default, so other adapters ignore it).
+`OperationOptions` carries the modifiers that affect behavior across all adapters: `no_confirm`, `use_sudo`, `verbose`, `dry_run`, `show_commands`, `install_behavior`, `extra_flags`, `force`, `source`, `list_all` (`list --all`: also packages the package manager does not manage itself, which only nixos tells apart, and each package's source in brackets), `allow_unfree` (`install --unfree`: only nixos and nix-profile refuse unfree packages by default, so other adapters ignore it).
 
 `source` is a `PackageSource` (`Any`/`Official`/`User`, set by `--official`/`--user`) restricting which repositories an operation draws from (e.g. paru's `--repo`/`--aur`, or `-Qn`/`-Qm` for listing). It only applies to operations where `Operation::is_source_filterable()` is true (install, upgrade, upgrade-all, search, list, info); others ignore it. `PacMagic::execute` rejects a source the adapter's `supports_source()` doesn't accept with `SourceNotSupported`, and the pre-install update/upgrade always runs with `Any`, so restricting an install never causes a partial upgrade.
 
@@ -84,6 +84,7 @@ src/adapters/
 ├── paru.rs         # Arch Linux AUR helper (paru)
 ├── brew.rs         # macOS Homebrew
 ├── nixos.rs        # NixOS: edits a package list in the system flake, then nixos-rebuild
+├── nix_profile.rs  # nix profile: the user's own Nix profile, on any system with Nix
 └── winget.rs       # Windows Package Manager
 ```
 
@@ -95,6 +96,8 @@ The `nixos` adapter is the exception on both counts, because NixOS installs by c
 - Its side effect is a file write: it keeps the packages it manages in `pacmagic-packages.json` at the root of the system flake, read by a `pacmagic.nix` module that `pacmagic init-nixos` writes, and on a later run updates only while it is exactly as some pacmagic version wrote it (so the old versions stay in the code, for that comparison). The JSON also records which unfree package names each `--unfree` package needs allowed, which the module hands to `nixpkgs.config.allowUnfreePackages`, a list nixpkgs merges with the user's own unfree settings. `CommandExecutor` cannot dry-run a file write, so the adapter checks `dry_run` itself and prints what it would change. It then applies the change with one `nixos-rebuild`, and restores the previous file if that fails.
 - It never edits hand-written Nix and runs no git command that writes; it only checks, read-only, that both files are tracked, since a flake ignores untracked files.
 - `update` moves only the flake inputs in `update_inputs` (default `nixpkgs`), never all of them, and per-package `upgrade` is unsupported: versions follow the flake lock.
+
+The `nix-profile` adapter also holds its settings (the `flake` packages come from), but is otherwise an ordinary command wrapper around `nix profile`. It reuses the nixos adapter's attribute-path validation and search, store-path and file-listing helpers, and resolves a name to a profile element by element name or by the attribute path it was installed as. Its priority is below every system package manager, so it coexists with `nixos` (and apt, brew…) and is auto-detected only where Nix is the only package manager.
 
 ### 4. Configuration Layer
 

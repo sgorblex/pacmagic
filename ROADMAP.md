@@ -11,6 +11,7 @@ Completed:
 - Package-name/search-query validation (injection prevention)
 - Pre-update/upgrade policy for installs (`InstallPreUpdateBehavior`)
 - NixOS adapter: declarative installs into the system flake through a pacmagic-owned package list (`pacmagic init-nixos`)
+- nix-profile adapter: the user's own Nix profile (`nix profile`), on NixOS or any system with Nix
 - Automated releases via release-please: version bumping, `CHANGELOG.md`, GitHub Releases, and binary builds (see `CONTRIBUTING.md`)
 
 ## Next up: design & performance refactor
@@ -24,7 +25,7 @@ Following the existing adapter pattern documented in `CONTRIBUTING.md`:
 - [ ] DNF adapter (Fedora, RHEL)
 - [ ] Zypper adapter (openSUSE)
 - [ ] APK adapter (Alpine Linux)
-- [ ] NixOS: channel-based (non-flake) systems, and a `nix-profile` adapter for Nix on other systems
+- [ ] NixOS: channel-based (non-flake) systems
 - [ ] PPA support in the APT adapter (`PackageManagerExt::add_repository`/`remove_repository`)
 - [ ] Publish to crates.io (`cargo publish` gated on release-please's `release_created`, once a `CARGO_REGISTRY_TOKEN` secret is configured)
 

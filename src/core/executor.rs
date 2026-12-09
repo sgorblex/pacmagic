@@ -27,10 +27,12 @@ impl CommandExecutor {
         let debug_str = format!("{:?}", command);
         let mut parts = Vec::new();
         let mut chars = debug_str.chars().peekable();
+        // Unquoted text before a quoted part, such as `KEY=` of an env var
+        let mut prefix = String::new();
 
         while let Some(ch) = chars.next() {
             if ch == '"' {
-                let mut part = String::new();
+                let mut part = std::mem::take(&mut prefix);
                 for next_ch in chars.by_ref() {
                     if next_ch == '"' {
                         break;
@@ -40,6 +42,10 @@ impl CommandExecutor {
                 if !part.is_empty() {
                     parts.push(part);
                 }
+            } else if ch.is_whitespace() {
+                prefix.clear();
+            } else {
+                prefix.push(ch);
             }
         }
 
@@ -301,6 +307,17 @@ mod tests {
         assert!(formatted.contains("echo"));
         assert!(formatted.contains("test"));
         assert!(formatted.contains("hello"));
+    }
+
+    #[test]
+    fn test_format_command_keeps_env_names() {
+        let executor = CommandExecutor::new(false, false);
+        let mut cmd = Command::new("nix");
+        cmd.env("NIXPKGS_ALLOW_UNFREE", "1").arg("--impure");
+        assert_eq!(
+            executor.format_command(&cmd),
+            "NIXPKGS_ALLOW_UNFREE=1 nix --impure"
+        );
     }
 
     #[test]

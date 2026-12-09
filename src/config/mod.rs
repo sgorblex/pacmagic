@@ -362,6 +362,12 @@ impl Config {
                 out.push_str("# install --unfree), \"allow\", \"deny\", or \"ask\"\n");
                 out.push_str("# unfree = \"flag\"\n");
             }
+            if *pm == "nix-profile" {
+                out.push_str(
+                    "\n# The flake packages are installed and searched from (a flake reference)\n",
+                );
+                out.push_str("# flake = \"nixpkgs\"\n");
+            }
         }
 
         out
